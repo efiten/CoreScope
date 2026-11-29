@@ -89,6 +89,7 @@ func main() {
 	}
 	defer store.Close()
 	log.Printf("SQLite opened: %s", cfg.DBPath)
+	startPollReadings(store, cfg) // fork-only (#2502 stopgap)
 
 	// Async backfill: path_json from raw_hex (#888) — must not block MQTT startup
 	store.BackfillPathJSONAsync()

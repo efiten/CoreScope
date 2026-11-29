@@ -8,6 +8,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -174,5 +175,85 @@ func TestIsPollReadingsTopic(t *testing.T) {
 		if isPollReadingsTopic(strings.Split(topic, "/")) {
 			t.Errorf("%s should not be a poll readings topic", topic)
 		}
+	}
+}
+
+func pollRows(t *testing.T, store *Store) []string {
+	t.Helper()
+	rows, err := store.db.Query(`SELECT node_id, observer_id, sampled_at, COALESCE(battery_mv, -1), COALESCE(temperature_c, -999), COALESCE(snr, -999), COALESCE(rssi, 0), COALESCE(reply_hops, -1), COALESCE(method, '') FROM node_poll_readings ORDER BY node_id, sampled_at`)
+	if err != nil {
+		t.Fatalf("query node_poll_readings: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var node, obs, at, method string
+		var mv, rssi, hops int
+		var tc, snr float64
+		if err := rows.Scan(&node, &obs, &at, &mv, &tc, &snr, &rssi, &hops, &method); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%.8s %.8s %s %d %.1f %.1f %d %d %s", node, obs, at, mv, tc, snr, rssi, hops, method))
+	}
+	return out
+}
+
+func TestHandlePollReadingsRecordsHistory(t *testing.T) {
+	store := openNeighborsStore(t)
+	if err := store.EnsurePollReadingsTable(); err != nil {
+		t.Fatal(err)
+	}
+	seedNode(t, store, pollNodeA)
+	msg := pollMsg(t, `{"v":1,"origin_id":"`+pollObsUpper+`","readings":[
+		{"node_id":"`+pollNodeA+`","battery_mv":4080,"reply_hops":0,"method":"telemetry","sampled_at":"2026-11-29T10:59:31+01:00","snr":12.7,"rssi":-88,"temperature_c":-1.7},
+		{"node_id":"`+pollNodeB+`","method":"telemetry","sampled_at":"2026-11-29T09:30:00Z","temperature_c":2.5}]}`)
+	if n := handlePollReadings(store, "test", pollObsLower, msg, pollNow); n != 2 {
+		t.Fatalf("stored %d, want 2", n)
+	}
+	// The same message again (a QoS 1 redelivery) adds no rows.
+	handlePollReadings(store, "test", pollObsLower, msg, pollNow)
+	got := pollRows(t, store)
+	want := []string{
+		"49a98584 51c9a1b2 2026-11-29T09:59:31Z 4080 -1.7 12.7 -88 0 telemetry",
+		"e3adeca4 51c9a1b2 2026-11-29T09:30:00Z -1 2.5 -999.0 0 -1 telemetry",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("rows:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestPruneOldPollReadings(t *testing.T) {
+	store := openNeighborsStore(t)
+	if err := store.EnsurePollReadingsTable(); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().UTC().AddDate(0, 0, -31).Format(time.RFC3339)
+	fresh := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	for _, at := range []string{old, fresh} {
+		mv := 4000
+		if err := store.InsertPollReading(pollReading{NodeID: pollNodeA, ObserverID: pollObsLower, SampledAt: at, BatteryMv: &mv}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := store.PruneOldPollReadings(30)
+	if err != nil || n != 1 {
+		t.Fatalf("pruned %d (%v), want 1", n, err)
+	}
+	if got := pollRows(t, store); len(got) != 1 || !strings.Contains(got[0], fresh) {
+		t.Errorf("left %v, want only the fresh row", got)
+	}
+	if n, _ := store.PruneOldPollReadings(0); n != 0 {
+		t.Errorf("0 days must not prune, pruned %d", n)
+	}
+}
+
+func TestPollReadingsRetentionDays(t *testing.T) {
+	if d := pollCfg(true).PollReadingsRetentionDays(); d != 30 {
+		t.Errorf("default = %d, want 30", d)
+	}
+	c := pollCfg(true)
+	c.PollReadings.RetentionDays = 7
+	if d := c.PollReadingsRetentionDays(); d != 7 {
+		t.Errorf("configured = %d, want 7", d)
 	}
 }
