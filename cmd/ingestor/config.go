@@ -66,6 +66,7 @@ type Config struct {
 	ClientRegions        *ClientRegionsConfig        `json:"clientRegions,omitempty"`
 	ClientNodeNames      *ClientNodeNamesConfig      `json:"clientNodeNames,omitempty"`
 	ClientUplink         *ClientUplinkConfig         `json:"clientUplink,omitempty"`
+	PollReadings         *PollReadingsConfig         `json:"pollReadings,omitempty"`
 	GeoFilter            *GeoFilterConfig            `json:"geo_filter,omitempty"`
 	// PathTrust configures the minimum path-hash prefix length trusted as
 	// mapping/topology evidence (issue #1784).
