@@ -304,7 +304,7 @@
           </div>
           <div class="analytics-chart-card full">
             <h4>Battery Voltage <span id="batteryStatusBadge" style="font-size:11px;font-weight:normal;margin-left:8px"></span></h4>
-            <div class="analytics-chart-desc">Battery voltage over time from observer status reports — flat line means full, downward slope means draining</div>
+            <div class="analytics-chart-desc">Battery voltage over time from observer status reports and polling observers — flat line means full, downward slope means draining</div>
             <canvas id="batteryChart" role="img" aria-label="Battery voltage trend chart"></canvas>
             <div id="batteryEmpty" style="display:none;padding:20px;text-align:center;color:var(--text-muted);font-size:12px">No battery telemetry recorded for this node in this window.</div>
           </div>
@@ -468,6 +468,12 @@
         ? STATUS_COLOR[data.status] : STATUS_COLOR.unknown;
     }
 
+    // Fork-only (#2502): temperature from polling observers, below the battery chart.
+    if (window.NodePollReadings && ctx) {
+      const tc = window.NodePollReadings.temperatureChart(ctx.parentNode, data, days);
+      if (tc) charts.push(tc);
+    }
+
     if (!ctx || samples.length === 0) {
       if (ctx) ctx.style.display = 'none';
       if (empty) empty.style.display = 'block';
@@ -497,7 +503,10 @@
       },
       options: {
         responsive: true,
-        plugins: { legend: { display: true, position: 'bottom' } },
+        // Fork-only (#2502): the tooltip names the polling observer behind a point.
+        plugins: Object.assign({ legend: { display: true, position: 'bottom' } },
+          window.NodePollReadings && window.NodePollReadings.batteryTooltip(samples)
+            ? { tooltip: window.NodePollReadings.batteryTooltip(samples) } : {}),
         scales: { x: { ticks: { maxTicksAutoSkip: true, maxRotation: 45 } }, y: { title: { display: true, text: 'mV' } } }
       }
     });
