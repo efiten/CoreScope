@@ -333,7 +333,7 @@ func (s *Server) handleNodeScopes(w http.ResponseWriter, r *http.Request) {
 		return raw, nil
 	})
 	if err != nil {
-		writeError(w, 500, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	raw, ok := v.([]byte)
