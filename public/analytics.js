@@ -25,6 +25,14 @@
   // is no longer the newest request draws nothing (#2461).
   var _subpathGen = 0;
   var _subpathMap = null; // subpath detail minimap; removed on re-render and page destroy (WebGL/Leaflet leak)
+  // Every path that drops the subpath map comes through here: the tile-sync
+  // record (nodes.js _applyTilesToNodeMap) goes first, then the Leaflet map.
+  function removeSubpathMap() {
+    if (!_subpathMap) return;
+    if (typeof window.__mcNodeTileSyncUnregister === 'function') window.__mcNodeTileSyncUnregister(_subpathMap);
+    window.MC_safeRemoveMap(_subpathMap);
+    _subpathMap = null;
+  }
   // #1085 — auto-refresh timer for the Roles tab. Started when the Roles
   // tab is rendered, cleared on tab switch and destroy.
   var _rolesRefreshTimer = null;
@@ -185,6 +193,7 @@
             <button class="tab-btn" data-tab="repeater-metrics">Repeater Metrics</button>
             <button class="tab-btn" data-tab="distance">Distance</button>
             <button class="tab-btn" data-tab="neighbor-graph">Neighbor Graph</button>
+            <button class="tab-btn" data-tab="neighbor-rank">Neighbor Rank</button>
             <button class="tab-btn" data-tab="rf-health">RF Health</button>
             <button class="tab-btn" data-tab="clock-health">Clock Health</button>
             <!-- #1085 — Roles tab folded in from former /#/roles standalone page.
@@ -224,6 +233,11 @@
       if (_currentTab !== 'rf-health') {
         var cleared = ['range', 'observer', 'from', 'to'];
         for (var i = 0; i < cleared.length; i++) updates[cleared[i]] = '';
+      }
+      // Neighbor Rank (#2100) owns 'q', 'role', 'page' and 'focus'.
+      if (_currentTab !== 'neighbor-rank') {
+        var nrKeys = ['q', 'role', 'page', 'focus'];
+        for (var j = 0; j < nrKeys.length; j++) updates[nrKeys[j]] = '';
       }
       var newHash = URLState.updateHashParams(updates, location.hash);
       if (newHash !== location.hash) history.replaceState(null, '', newHash);
@@ -304,6 +318,7 @@
       // from window.ROLE_COLORS, role swatches use CSS tokens, and the one
       // cached value (_labelColor) is re-read on restart.
       if (_currentTab === 'neighbor-graph' && _ngState) { startGraphRenderer(); return; }
+      if (_currentTab === 'subpaths') { refreshSubpaths(); return; }
       // Before the answers land there is nothing to re-render; loadAnalytics()
       // renders the tab with the current theme when they do.
       if (!_analyticsData.rfData) return;
@@ -388,6 +403,7 @@
   async function renderTab(tab) {
     _subpathGen++;
     const el = document.getElementById('analyticsContent');
+    removeSubpathMap(); // every branch below replaces the content holding it
     const d = _analyticsData;
     // A tab click or refresh before the bulk load lands keeps the loading
     // (or error) state instead of drawing from missing data (#2200).
@@ -409,6 +425,7 @@
       case 'repeater-metrics': await renderRepeaterMetricsTab(el); break;
       case 'distance': await renderDistanceTab(el); break;
       case 'neighbor-graph': await renderNeighborGraphTab(el); break;
+      case 'neighbor-rank': NeighborRank.render(el); break;
       case 'rf-health': await renderRFHealthTab(el); break;
       case 'clock-health': await renderClockHealthTab(el); break;
       case 'roles': await renderRolesTab(el); break;
@@ -1269,21 +1286,53 @@
     return out;
   }
 
+  // The Public channel's key is fixed. Keep it equal to builtinChannelKeys()
+  // in cmd/ingestor/main.go.
+  var PUBLIC_CHANNEL_KEY = '8b3387e9c5cdea6ac9e5edbaa115cd72';
+
   // Build the (hash byte → key name) map from ChannelDecrypt's stored keys.
   // Async because computeChannelHash uses subtle.digest. Returns {} if the
   // module or its keys are unavailable (graceful fallback).
-  async function buildHashKeyMap() {
-    if (typeof ChannelDecrypt === 'undefined' || !ChannelDecrypt.getStoredKeys) return {};
-    var keys = ChannelDecrypt.getStoredKeys();
-    var map = {};
+  //
+  // A stored key the server already decrypts with is left out: undecrypted
+  // packets on its byte are ones that key did not open, so it must not name
+  // their bucket. Compared by key, not by name, because a key added as hex
+  // or by QR is stored as "psk:<hex8>". Server keys are only derived for the
+  // bytes a stored key lands on, and compared per byte.
+  //
+  // The client can only know the server's key for Public and for #hashtag
+  // names (the key derives from the name). A channel an operator configured
+  // in channelKeys under a private name is not covered: a local copy of that
+  // key still names the undecrypted bucket.
+  async function buildHashKeyMap(channels, cd) {
+    if (!cd || !cd.getStoredKeys) return {};
+    var keys = cd.getStoredKeys();
+    var local = []; // { name, hex, hb }
+    var bytes = {};
     var names = Object.keys(keys || {});
     for (var ni = 0; ni < names.length; ni++) {
-      var name = names[ni];
       try {
-        var bytes = ChannelDecrypt.hexToBytes(keys[name]);
-        var hb = await ChannelDecrypt.computeChannelHash(bytes);
-        if (typeof hb === 'number') map[hb] = name;
+        var hb = await cd.computeChannelHash(cd.hexToBytes(keys[names[ni]]));
+        if (typeof hb !== 'number') continue;
+        local.push({ name: names[ni], hex: String(keys[names[ni]]).toLowerCase(), hb: hb });
+        bytes[hb] = true;
       } catch (e) { /* skip bad key */ }
+    }
+    var serverKeys = {};
+    for (var ci = 0; ci < (channels || []).length; ci++) {
+      var c = channels[ci];
+      var n = String(c.name || '');
+      var cb = parseInt(c.hash, 10);
+      if (c.encrypted || !bytes[cb]) continue;
+      try {
+        // Older packets carry "public": the ingestor normalises the casing since.
+        if (n.toLowerCase() === 'public') serverKeys[cb + '|' + PUBLIC_CHANNEL_KEY] = true;
+        else if (n.charAt(0) === '#') serverKeys[cb + '|' + cd.bytesToHex(await cd.deriveKey(n))] = true;
+      } catch (e) { /* no key for this name */ }
+    }
+    var map = {};
+    for (var li = 0; li < local.length; li++) {
+      if (!serverKeys[local[li].hb + '|' + local[li].hex]) map[local[li].hb] = local[li].name;
     }
     return map;
   }
@@ -1384,7 +1433,8 @@
     }
     applyDecorate({});
     ranOnce = true;
-    buildHashKeyMap().then(applyDecorate).catch(function () { /* graceful */ });
+    buildHashKeyMap(rawChannels, typeof ChannelDecrypt !== 'undefined' ? ChannelDecrypt : null)
+      .then(applyDecorate).catch(function () { /* graceful */ });
 
     var timelineHtml = renderChannelTimeline(ch.channelTimeline);
     var topSendersHtml = renderTopSenders(ch.topSenders);
@@ -2233,7 +2283,37 @@
       <strong><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-globe"/></svg> Distant</strong> &gt;${t200}: beyond 915MHz range — internet bridge, MQTT gateway, or separate networks
     </div>`;
   }
-    async function renderSubpaths(el) {
+  function subpathFilters() {
+    return { hideShort: !!window.MC_getHide1ByteHops?.(), trust: window.MC_getPathTrustThreshold?.() ?? 1 };
+  }
+
+  async function refreshSubpaths() {
+    const list = document.getElementById('subpathList');
+    if (!list) {
+      if (document.getElementById('subpathListError')) return renderTab('subpaths');
+      return; // A pending render reads the current settings when it lands.
+    }
+    const refresh = document.getElementById('subpathDetail')?.refreshRoute;
+    const filters = subpathFilters();
+    // Rows use CSS theme colours. Only a change to the hop filters changes the list.
+    if (filters.hideShort === list.routeFilters.hideShort && filters.trust === list.routeFilters.trust) {
+      if (refresh) refresh();
+      return;
+    }
+    const hops = list.querySelector('.subpath-selected')?.dataset.hops;
+    const rendered = renderTab('subpaths');
+    const gen = _subpathGen;
+    await rendered;
+    if (!hops || !refresh || gen !== _subpathGen) return;
+    const row = document.querySelector('#subpathList tr[data-hops="' + CSS.escape(hops) + '"]');
+    if (row && row.style.display !== 'none') {
+      row.classList.add('subpath-selected');
+      refresh();
+    }
+  }
+
+  async function renderSubpaths(el) {
+    const gen = _subpathGen;
     el.innerHTML = '<div class="text-center text-muted" style="padding:40px">Analyzing route patterns…</div>';
     try {
       const rq = RegionFilter.regionQueryString();
@@ -2243,7 +2323,9 @@
       const twVal = twEl ? twEl.value : '';
       const tws = twVal ? '&window=' + encodeURIComponent(twVal) : '';
       const bulk = await api('/analytics/subpaths-bulk?groups=2-2:50,3-3:30,4-4:20,5-8:15' + rq + tws, { ttl: CLIENT_TTL.analyticsRF });
+      if (gen !== _subpathGen) return;
       const [d2, d3, d4, d5] = bulk.results;
+      const filters = subpathFilters();
 
       function renderTable(data, title) {
         if (!data.subpaths.length) return `<h4>${title}</h4><div class="text-muted">No data</div>`;
@@ -2251,11 +2333,11 @@
         // whose underlying rawHops contain any 1-byte hex token. We filter
         // INPUT (not just CSS-hide) so the displayed % and ordering reflect
         // the surviving population.
-        const _hide1 = !!(typeof window !== 'undefined' && window.MC_getHide1ByteHops && window.MC_getHide1ByteHops());
+        const _hide1 = filters.hideShort;
         // #1784 — path trust threshold: filter patterns whose hops are below
         // the configured minimum hash bytes for mapping. Operators set this
         // via pathTrust.minHashBytesForMapping in config.json (default 2).
-        const _trustTT = (typeof window !== 'undefined' && window.MC_getPathTrustThreshold) ? window.MC_getPathTrustThreshold() : 1;
+        const _trustTT = filters.trust;
         const _hop1 = function (h) { return String(h || '').length === 2; };
         const _meetsTrust = function (h) {
           if (_trustTT <= 1) return true;
@@ -2332,6 +2414,7 @@
 
       // Bind to this render's list. The analytics container survives tab changes.
       const list = el.querySelector('#subpathList');
+      list.routeFilters = filters;
       list.addEventListener('click', e => {
         const tr = e.target.closest('tr[data-hops]');
         if (!tr) return;
@@ -2359,17 +2442,21 @@
       toggle.addEventListener('change', applyCollisionFilter);
       applyCollisionFilter();
     } catch (e) {
-      el.innerHTML = `<div class="text-muted">Error loading subpath data: ${e.message}</div>`;
+      if (gen !== _subpathGen) return;
+      el.innerHTML = `<div id="subpathListError" class="text-muted">Error loading subpath data: ${e.message}</div>`;
     }
   }
 
-  async function loadSubpathDetail(hopsStr) {
+  async function loadSubpathDetail(hopsStr, previousRequest) {
     const gen = ++_subpathGen;
     const panel = document.getElementById('subpathDetail');
+    removeSubpathMap(); // its container goes with the panel's content
     panel.classList.remove('collapsed');
     panel.innerHTML = '<div class="text-center text-muted" style="padding:40px">Loading…</div>';
     try {
-      const data = await api('/analytics/subpath-detail?hops=' + encodeURIComponent(hopsStr), { ttl: CLIENT_TTL.analyticsRF });
+      const request = previousRequest || api('/analytics/subpath-detail?hops=' + encodeURIComponent(hopsStr), { ttl: CLIENT_TTL.analyticsRF });
+      panel.refreshRoute = () => loadSubpathDetail(hopsStr, request);
+      const data = await request;
       if (gen !== _subpathGen) return;
       renderSubpathDetail(panel, data);
     } catch (e) {
@@ -2383,6 +2470,7 @@
     const hasMap = nodesWithLoc.length >= 2;
     const maxHour = Math.max(...data.hourDistribution, 1);
 
+    removeSubpathMap(); // its container goes with the panel's content
     panel.innerHTML = `
       <div class="subpath-detail-inner">
         <h4>${data.nodes.map(n => esc(n.name)).join(' → ')}</h4>
@@ -2455,21 +2543,15 @@
 
     // Render minimap
     if (hasMap && typeof L !== 'undefined') {
-      if (_subpathMap) { try { _subpathMap.remove(); } catch (_e) {} _subpathMap = null; }
       const map = L.map('subpathMap', { zoomControl: false, attributionControl: false });
       _subpathMap = map;
-      // Shared resolver for attribution/maxZoom parity with the other maps
-      // (OpenTopoMap caps at 17, USGS at 16 — a hardcoded 18 404s above those).
-      const _tileR = (typeof window.MC_resolveTile === 'function')
-        ? window.MC_resolveTile(typeof window.MC_isDarkTheme === 'function' ? window.MC_isDarkTheme() : false)
-        : null;
-      (_tileR && typeof window.MC_buildTileLayer === 'function'
-        ? window.MC_buildTileLayer(_tileR, { raster: true })
-        : L.tileLayer((_tileR && _tileR.url) || getTileUrl(), { maxZoom: (_tileR && _tileR.maxZoom) || 18 })).addTo(map);
-      try { // dark-inverted providers need their CSS filter on this map too
-        const _pane = _tileR && _tileR.invertFilter && map.getPane('tilePane');
-        if (_pane) _pane.style.filter = _tileR.invertFilter;
-      } catch (_e) {}
+      // The tile credit, compact on this small map, before the tiles (#2441).
+      if (typeof window.MC_addAttribution === 'function') window.MC_addAttribution(map, { compact: true });
+      // The shared helper (nodes.js) builds the pick for the current theme,
+      // with the provider's own maxZoom (OpenTopoMap 17, USGS 16) and filter,
+      // and keeps following it: a pick here or in another tab, a theme flip.
+      if (typeof window._applyTilesToNodeMap === 'function') window._applyTilesToNodeMap(map);
+      else L.tileLayer(getTileUrl(), { maxZoom: 18 }).addTo(map);
 
       const latlngs = [];
       nodesWithLoc.forEach((n, i) => {
@@ -2493,6 +2575,11 @@
     el.innerHTML = '<div style="padding:40px;text-align:center;color:var(--text-muted)">Loading node analytics…</div>';
     try {
       const rq = RegionFilter.regionQueryString() + AreaFilter.areaQueryString();
+      const selected = new URLSearchParams(rq);
+      const mapQuery = new URLSearchParams({ foreign: 'true', lastHeard: 'all' });
+      if (selected.has('region')) mapQuery.set('iata', selected.get('region'));
+      if (selected.has('area')) mapQuery.set('area', selected.get('area'));
+      else if (!selected.has('region')) mapQuery.set('area', '__all__');
       const [nodesResp, bulkHealth] = await Promise.all([
         fetchAllNodes('&sortBy=lastSeen' + rq, { ttl: CLIENT_TTL.nodeList }),
         api('/nodes/bulk-health?limit=50' + rq, { ttl: CLIENT_TTL.analyticsRF })
@@ -2516,7 +2603,9 @@
       const roleCounts = Object.fromEntries(Object.keys(ROLE_COLORS).map(role => [role, 0]));
       const now = Date.now();
       let active = 0, degraded = 0, silent = 0;
+      let foreignNodes = 0;
       nodes.forEach(function(n) {
+        if (n.foreign === true) foreignNodes++;
         const role = Object.prototype.hasOwnProperty.call(roleCounts, n.role) ? n.role : 'unknown';
         roleCounts[role]++;
         const s = getHealthStatus(n.role, n.last_heard || n.last_seen, now);
@@ -2554,6 +2643,11 @@
             <div class="analytics-stat-card" style="flex:1;min-width:120px;text-align:center;padding:16px;background:var(--card-bg);border:1px solid var(--border);border-radius:8px">
               <div style="font-size:28px;font-weight:700">${totalNodes}</div>
               <div style="font-size:11px;text-transform:uppercase;color:var(--text-muted)">Total Nodes</div>
+            </div>
+            <div class="analytics-stat-card" style="flex:1;min-width:120px;padding:16px;border-radius:8px">
+              <div style="font-size:28px;font-weight:700">${foreignNodes}</div>
+              <div class="stat-label">Nodes with a past foreign advert</div>
+              <div class="stat-detail"><a class="analytics-link" href="#/map?${esc(mapQuery.toString())}">Map flagged nodes with a location</a></div>
             </div>
           </div>
 
@@ -3214,13 +3308,14 @@
     }
   }
 
-function destroy() { _subpathGen++; if (_subpathMap) { window.MC_safeRemoveMap(_subpathMap); _subpathMap = null; } _stopRolesRefresh(); _stopScopesRefresh(); _stopDistanceRetry(); _analyticsData = {}; _loadError = null; if (_regionChangeHandler) { RegionFilter.offChange(_regionChangeHandler); _regionChangeHandler = null; } if (_areaChangeHandler) { AreaFilter.offChange(_areaChangeHandler); _areaChangeHandler = null; } _channelData = null; if (_ngState && _ngState.animId) { cancelAnimationFrame(_ngState.animId); } _ngState = null; if (_themeRefreshHandler) { window.removeEventListener('theme-refresh', _themeRefreshHandler); _themeRefreshHandler = null; } }
+function destroy() { _subpathGen++; removeSubpathMap(); _stopRolesRefresh(); _stopScopesRefresh(); _stopDistanceRetry(); _analyticsData = {}; _loadError = null; if (_regionChangeHandler) { RegionFilter.offChange(_regionChangeHandler); _regionChangeHandler = null; } if (_areaChangeHandler) { AreaFilter.offChange(_areaChangeHandler); _areaChangeHandler = null; } _channelData = null; if (_ngState && _ngState.animId) { cancelAnimationFrame(_ngState.animId); } _ngState = null; if (_themeRefreshHandler) { window.removeEventListener('theme-refresh', _themeRefreshHandler); _themeRefreshHandler = null; } }
 
   // Expose for testing
   if (typeof window !== 'undefined') {
     window._distanceIsBuilding = _distanceIsBuilding;
   window._distanceRetryDelayMs = _distanceRetryDelayMs;
   window._analyticsDecorateChannels = decorateAnalyticsChannels;
+  window._analyticsBuildHashKeyMap = buildHashKeyMap;
     window._analyticsSortChannels = sortChannels;
     window._analyticsLoadChannelSort = loadChannelSort;
     window._analyticsSaveChannelSort = saveChannelSort;
@@ -3255,7 +3350,7 @@ function destroy() { _subpathGen++; if (_subpathMap) { window.MC_safeRemoveMap(_
             <span id="ngMinScoreVal">0.70</span>
           </label>
           <label style="font-size:13px">Confidence:
-            <select id="ngConfidence" style="font-size:12px;padding:2px 4px">
+            <select id="ngConfidence">
               <option value="all">Show All</option>
               <option value="high">High Only</option>
               <option value="hide-ambiguous">Hide Ambiguous</option>

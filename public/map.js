@@ -28,6 +28,8 @@
   // Bumped by init() and destroy(): an init() whose await outlives its page
   // sees a different value and stops before touching the next page's DOM.
   let pageGen = 0;
+  // Observer IATAs from a dashboard link are separate from the map's saved RF region scope.
+  let linkedIata = '';
   // AreaFilter subscription, removed in destroy() so visits don't accumulate listeners.
   let _areaChangeHandler = null;
   let topRoutesAccentCache = ''; // cached --accent, invalidated on theme-refresh
@@ -208,11 +210,9 @@
     return ev.declared || ev.observed;
   }
 
-  // nodeFiltersNarrowed says whether a node filter that also removes
-  // non-forwarding roles is active. The observer layer stands down while it
-  // is (see observerLayerShown).
+  // Plain observer pins have no node scope, region or foreign-advert evidence.
   function nodeFiltersNarrowed(f) {
-    return (!!f.scopeState && f.scopeState !== 'all') || !!f.regionScope;
+    return (!!f.scopeState && f.scopeState !== 'all') || !!f.regionScope || !!f.foreignOnly;
   }
 
   // observerLayerShown decides whether _renderMarkersInner draws the plain
@@ -227,11 +227,17 @@
     return !!f.observer && !nodeFiltersNarrowed(f);
   }
 
+  function isMappableNode(n, foreignOnly) {
+    return !!n && Number.isFinite(n.lat) && Number.isFinite(n.lon) &&
+      Math.abs(n.lat) <= 90 && Math.abs(n.lon) <= 180 &&
+      (n.lat !== 0 || n.lon !== 0) && (!foreignOnly || n.foreign === true);
+  }
+
   // nodePassesMapFilters is the marker filter _renderMarkersInner runs over
   // the loaded nodes. ctx carries the neighbor-filter state
   // ({ selectedReferenceNode, neighborPubkeys }).
   function nodePassesMapFilters(n, f, ctx) {
-    if (!n.lat || !n.lon) return false;
+    if (!isMappableNode(n, f.foreignOnly)) return false;
     if (!f[n.role || 'companion']) return false;
     // Byte size filter (applies only to repeaters). A node with no observed
     // size is its own bucket: folding it into "1-byte" made that bucket a
@@ -285,7 +291,7 @@
       return e;
     }
     (list || []).forEach(function (n) {
-      if (!n || !n.lat || !n.lon) return;
+      if (!isMappableNode(n, false)) return;
       var seen = new Set();
       var declared = new Set();
       (Array.isArray(n.declared_regions) ? n.declared_regions : []).forEach(function (r) {
@@ -524,6 +530,10 @@
 
   async function init(container) {
     const gen = ++pageGen;
+    const urlParams = new URLSearchParams(location.hash.split('?')[1] || '');
+    linkedIata = urlParams.get('iata') || '';
+    const linkedArea = urlParams.get('area');
+    const linkedFilters = !!linkedIata || linkedArea !== null;
     container.innerHTML = `
       <div id="map-wrap" style="position:relative;width:100%;height:100%;display:flex;">
         <div id="leaflet-map" style="flex:1 1 0%;height:100%;"></div>
@@ -569,9 +579,10 @@
             <label for="mcHashLabels"><input type="checkbox" id="mcHashLabels"> Hash prefix labels</label>
             <label for="mcMultiByte"><input type="checkbox" id="mcMultiByte"> Multi-byte support</label>
             <label for="mcScopeOverlay" title="Colour repeater markers by their region-scope configuration"><input type="checkbox" id="mcScopeOverlay"> Scope config colours</label>
-            <label for="mcEstimated" title="Repeaters that never sent an advert, placed from where mobile companions heard them. Dashed circle = uncertainty. Follows the repeater role filter only, not the area, region or last-heard filters."><input type="checkbox" id="mcEstimated"> Estimated positions <span class="mc-est-legend" aria-hidden="true">≈</span></label>
+            <label for="mcEstimated" title="Repeaters that never sent an advert, placed from where mobile companions heard them. Dashed circle = uncertainty. Hidden when filtering for past foreign adverts or excluding repeaters. Independent of area, region and last-heard filters."><input type="checkbox" id="mcEstimated"> Estimated positions <span class="mc-est-legend" aria-hidden="true">≈</span></label>
             <label id="mcGeoFilterLabel" for="mcGeoFilter" style="display:none"><input type="checkbox" id="mcGeoFilter"> Mesh live area</label>
           </fieldset>
+          ${linkedFilters ? '<div><span id="mcLinkedNodeSelection"></span> <button type="button" id="mcClearLinkedFilters" class="btn btn-sm">Clear linked filters</button></div>' : ''}
           <div id="mapAreaFilter"></div>
           <fieldset class="mc-section">
             <legend class="mc-label">Status</legend>
@@ -591,6 +602,7 @@
           </fieldset>
           <fieldset class="mc-section">
             <legend class="mc-label">Filters</legend>
+            <label for="mcForeignOnly" title="${FOREIGN_ADVERT_DESCRIPTION}"><input type="checkbox" id="mcForeignOnly"> Only nodes with a past foreign advert</label>
             <label for="mcNeighbors"><input type="checkbox" id="mcNeighbors"> Show direct neighbors</label>
             <div id="mcNeighborRef" style="display:none;font-size:11px;color:var(--text-muted);margin-top:2px;padding-left:20px;">Ref: <span id="mcNeighborRefName">—</span></div>
             <div id="mcNeighborHint" style="display:none;font-size:11px;color:var(--text-muted);margin-top:2px;padding-left:20px;">Click a node marker to set the reference node</div>
@@ -622,6 +634,7 @@
               <option value="24h">24 hours</option>
               <option value="7d">7 days</option>
               <option value="30d" selected>30 days</option>
+              <option value="all">All time</option>
             </select>
           </fieldset>
           <fieldset class="mc-section">
@@ -631,6 +644,8 @@
         </div>
       </div>`;
 
+    const viewArea = linkedArea && linkedArea !== '__all__' ? linkedArea : null;
+    const areasReady = AreaFilter.init(document.getElementById('mapAreaFilter'), linkedFilters ? viewArea : undefined);
     // Init Leaflet — restore saved position or use configurable defaults (#115)
     let defaultCenter = [37.6, -122.1];
     let defaultZoom = 9;
@@ -644,7 +659,6 @@
     let initZoom = defaultZoom;
     // Check URL query params first (from packet detail links). #1709: shared
     // parseViewportHash helper validates lat/lon together + clamps zoom.
-    const urlParams = new URLSearchParams(location.hash.split('?')[1] || '');
     const vp = (typeof parseViewportHash === 'function')
       ? parseViewportHash(location.hash) : null;
     if (vp) {
@@ -811,6 +825,17 @@
     const heatEl = document.getElementById('mcHeatmap');
     if (localStorage.getItem('meshcore-map-heatmap') === 'true') { heatEl.checked = true; }
     heatEl.addEventListener('change', e => { localStorage.setItem('meshcore-map-heatmap', e.target.checked); toggleHeatmap(e.target.checked); });
+    const foreignEl = document.getElementById('mcForeignOnly');
+    filters.foreignOnly = urlParams.get('foreign') === 'true';
+    foreignEl.checked = filters.foreignOnly;
+    foreignEl.addEventListener('change', () => {
+      filters.foreignOnly = foreignEl.checked;
+      const hash = URLState.updateHashParams({ foreign: filters.foreignOnly ? 'true' : null }, location.hash);
+      history.replaceState(history.state, '', hash);
+      renderMarkers();
+      renderEstimated();
+      if (heatEl.checked) toggleHeatmap(true);
+    });
     document.getElementById('mcNeighbors').addEventListener('change', e => {
       filters.neighbors = e.target.checked;
       const hintEl = document.getElementById('mcNeighborHint');
@@ -899,11 +924,39 @@
       estimatedEl.checked = filters.estimated;
       estimatedEl.addEventListener('change', e => { filters.estimated = e.target.checked; localStorage.setItem('meshcore-map-estimated', e.target.checked); renderEstimated(); });
     }
-    document.getElementById('mcLastHeard').addEventListener('change', e => { filters.lastHeard = e.target.value; loadNodes(); });
+    // All areas can draw immediately. Only a named linked or saved area needs validation.
+    const areasLoaded = (viewArea || AreaFilter.areaQueryString()) ? await areasReady : false;
+    if (gen !== pageGen) return;
+    const lastHeard = document.getElementById('mcLastHeard');
+    lastHeard.value = urlParams.get('lastHeard') || '30d';
+    if (!lastHeard.value) lastHeard.value = '30d'; // An unsupported value selects no option.
+    filters.lastHeard = lastHeard.value;
+    lastHeard.addEventListener('change', () => {
+      filters.lastHeard = lastHeard.value;
+      history.replaceState(history.state, '', URLState.updateHashParams({ lastHeard: filters.lastHeard === '30d' ? null : filters.lastHeard }, location.hash));
+      loadNodes();
+    });
 
-    AreaFilter.init(document.getElementById('mapAreaFilter'));
+    function updateLinkedArea(area) {
+      // An area-only view must keep All explicit when a different area is saved.
+      const nextArea = area || (linkedIata ? null : '__all__');
+      history.replaceState(history.state, '', URLState.updateHashParams({ area: nextArea }, location.hash));
+    }
+    if (linkedFilters) {
+      document.getElementById('mcLinkedNodeSelection').textContent = linkedIata ? 'Observer IATA · ' + linkedIata.split(',').join(', ') : 'Linked filters';
+      document.getElementById('mcClearLinkedFilters').onclick = () => {
+        location.hash = URLState.updateHashParams({ iata: null, area: null, lastHeard: null }, location.hash);
+      };
+      if (areasLoaded) {
+        const area = AreaFilter.getSelected();
+        if (area !== viewArea) updateLinkedArea(area);
+      }
+    }
     if (_areaChangeHandler) AreaFilter.offChange(_areaChangeHandler);
-    _areaChangeHandler = AreaFilter.onChange(function () { loadNodes(); });
+    _areaChangeHandler = AreaFilter.onChange(function (area) {
+      if (linkedFilters) updateLinkedArea(area);
+      loadNodes();
+    });
 
     // Status filter buttons
     document.querySelectorAll('#mcStatusFilter .btn').forEach(btn => {
@@ -1552,7 +1605,7 @@
           const senderLat = decoded.lat != null ? decoded.lat : decoded.latitude;
           const senderLon = decoded.lon != null ? decoded.lon : decoded.longitude;
           const originPos = senderLat != null && senderLon != null ? { lat: senderLat, lon: senderLon } : null;
-          inferredHops = inferObservationPath(chosen, obsPos, originPos);
+          inferredHops = inferObservationPath(chosen, obsPos, originPos, pkt.payload_type);
         } catch (e) {
           console.warn('[deep-link] path inference failed', e);
         }
@@ -1740,15 +1793,18 @@
       REGION_NAMES = regions;
 
       const aqs = AreaFilter.areaQueryString();
+      const iataQuery = linkedIata ? '&region=' + encodeURIComponent(linkedIata) : '';
+      const lastHeard = filters.lastHeard;
+      const timeQuery = lastHeard === 'all' ? '' : '&lastHeard=' + lastHeard;
       // Paginate past the server's per-request node cap (listLimits.nodesMax)
       // so actively-relaying repeaters that last advertised hours ago still
       // appear instead of being truncated by the top-N window. See fetchAllNodes.
-      const data = await fetchAllNodes(`&lastHeard=${filters.lastHeard}${aqs}`, { ttl: CLIENT_TTL.nodeList });
+      const data = await fetchAllNodes(timeQuery + iataQuery + aqs, { ttl: CLIENT_TTL.nodeList });
       if (map !== loadingMap) return;
 
       // Load observers for jump buttons + map markers
       const obsData = await api('/observers', { ttl: CLIENT_TTL.observers });
-      if (map !== loadingMap) return;
+      if (map !== loadingMap || aqs !== AreaFilter.areaQueryString() || lastHeard !== filters.lastHeard) return;
       nodes = data.nodes || [];
       observers = obsData.observers || [];
       buildRoleChecks(data.counts || {});
@@ -1780,7 +1836,7 @@
       // If navigated with ?node=PUBKEY, center on and highlight that node
       if (targetNodeKey) {
         const targetNode = nodes.find(n => n.public_key === targetNodeKey);
-        if (targetNode && targetNode.lat && targetNode.lon) {
+        if (isMappableNode(targetNode, false)) {
           map.setView([targetNode.lat, targetNode.lon], 14);
           // Delay popup open slightly — Leaflet needs the map to settle after setView
           setTimeout(() => {
@@ -1837,7 +1893,7 @@
     if (!el) return;
     el.innerHTML = '';
     const nodePubkeys = new Set(nodes.map(n => (n.public_key || '').toLowerCase()));
-    const obsCount = observers.filter(o => o.lat && o.lon && !(o.id && nodePubkeys.has(o.id.toLowerCase()))).length;
+    const obsCount = observers.filter(o => isMappableNode(o, false) && !(o.id && nodePubkeys.has(o.id.toLowerCase()))).length;
     const roles = ['repeater', 'companion', 'room', 'sensor', 'observer'];
     const shapeMap = { repeater: '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-diamond"/></svg>', companion: '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-circle-fill"/></svg>', room: '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-square-fill"/></svg>', sensor: '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-triangle"/></svg>', observer: '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-star-fill"/></svg>' };
 
@@ -1947,17 +2003,17 @@
     // Find observers in this region, then find nodes seen by those observers
     const regionObserverIds = new Set(observers.filter(o => o.iata === iata).map(o => o.id || o.observer_id));
     // Filter nodes that have location; prefer nodes associated with region observers
-    let regionNodes = nodes.filter(n => n.lat && n.lon && n.observer_id && regionObserverIds.has(n.observer_id));
+    let regionNodes = nodes.filter(n => isMappableNode(n, false) && n.observer_id && regionObserverIds.has(n.observer_id));
     // Fallback: if observers don't link to nodes, use observers' own locations
     if (regionNodes.length === 0) {
-      const obsWithLoc = observers.filter(o => o.iata === iata && o.lat && o.lon);
+      const obsWithLoc = observers.filter(o => o.iata === iata && isMappableNode(o, false));
       if (obsWithLoc.length > 0) {
         const bounds = L.latLngBounds(obsWithLoc.map(o => [o.lat, o.lon]));
         map.fitBounds(bounds.pad(0.5), { padding: [40, 40], maxZoom: 12 });
         return;
       }
       // Final fallback: fit all nodes
-      regionNodes = nodes.filter(n => n.lat && n.lon);
+      regionNodes = nodes.filter(n => isMappableNode(n, false));
     }
     if (regionNodes.length === 0) return;
     const bounds = L.latLngBounds(regionNodes.map(n => [n.lat, n.lon]));
@@ -2082,12 +2138,11 @@
     }
   }
 
-  // renderEstimated draws the estimated positions, hidden with the toggle or
-  // when repeaters are filtered out (they are all repeaters).
+  // Reported-only repeaters have never advertised, so they cannot carry the flag.
   function renderEstimated() {
     if (!estimatedLayer || !window.MapEstimated) return;
     estimatedLayer.clearLayers();
-    if (filters.estimated && filters.repeater) window.MapEstimated.addTo(estimatedLayer, L, reported.nodes, reported.method);
+    if (filters.estimated && filters.repeater && !filters.foreignOnly) window.MapEstimated.addTo(estimatedLayer, L, reported.nodes, reported.method);
   }
 
   function renderMarkers() {
@@ -2102,7 +2157,15 @@
     if (markerLayer) {
       markerLayer.clearLayers();
     }
-    if (clusterGroup) clusterGroup.clearLayers();
+    if (clusterGroup && clusterGroup._chunkPending) {
+      // A queued addLayers chunk can repopulate a cleared group. Retire it
+      // before rebuilding, preserving visibility if a route hid the clusters.
+      const visible = map.hasLayer(clusterGroup);
+      retireClusterGroup(clusterGroup);
+      clusterGroup.remove();
+      clusterGroup = createClusterGroup();
+      if (visible) clusterGroup.addTo(map);
+    } else if (clusterGroup) clusterGroup.clearLayers();
     _currentMarkerData = [];
 
     const filterCtx = { selectedReferenceNode, neighborPubkeys };
@@ -2167,7 +2230,7 @@
     // the map; see observerLayerShown.
     if (observerLayerShown(filters)) {
       for (const obs of observers) {
-        if (!obs.lat || !obs.lon) continue;
+        if (!isMappableNode(obs, false)) continue;
         // Skip observers whose pubkey matches a displayed node — they're shown as combined markers
         if (obs.id && displayedNodePubkeys.has(obs.id.toLowerCase())) continue;
         const icon = makeMarkerIcon('observer');
@@ -2295,7 +2358,7 @@
 
   function buildPopup(node) {
     const key = node.public_key ? truncate(node.public_key, 16) : '—';
-    const loc = (node.lat && node.lon) ? `${node.lat.toFixed(5)}, ${node.lon.toFixed(5)}` : '—';
+    const loc = `${node.lat.toFixed(5)}, ${node.lon.toFixed(5)}`;
     const lastAdvert = node.last_seen ? timeAgo(node.last_seen) : '—';
     const roleBadge = `<span style="display:inline-block;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:600;background:${ROLE_COLORS[node.role] || '#4b5563'};color:#fff;">${(node.role || 'unknown').toUpperCase()}</span>`;
     // Check if this node is also an observer (combined repeater+observer)
@@ -2359,7 +2422,7 @@
   }
 
   function fitBounds() {
-    const nodesWithLoc = nodes.filter(n => n.lat && n.lon && filters[n.role || 'companion']);
+    const nodesWithLoc = nodes.filter(n => isMappableNode(n, false) && filters[n.role || 'companion']);
     if (nodesWithLoc.length === 0) return;
     if (nodesWithLoc.length === 1) {
       map.setView([nodesWithLoc[0].lat, nodesWithLoc[0].lon], 10);
@@ -2487,7 +2550,7 @@
   // no handle for (addLayers' bound closure), and clearLayers() does not stop
   // them. Once the map is gone the next chunk throws in this._map.getMinZoom()
   // (_addLayer per marker, _recursivelyAddChildrenToMap after the last one).
-  // The group is thrown away with the page, so shadow those two with no-ops on
+  // The retired group is thrown away, so shadow those two with no-ops on
   // this instance. Its zoom-animation queue does have a handle: drop it, its
   // callbacks only finish an animation on a map that no longer exists.
   function retireClusterGroup(group) {
@@ -2529,27 +2592,36 @@
   }
 
   function toggleHeatmap(on) {
-    if (!on || !map) {
-      if (heatLayer) { map.removeLayer(heatLayer); heatLayer = null; window._meshcoreHeatLayer = null; }
+    // A packet route can temporarily hide the base map layers.
+    if (on && heatLayer && map && !map.hasLayer(heatLayer)) return;
+    const points = [];
+    if (on && map) {
+      for (const n of nodes) {
+        if (isMappableNode(n, filters.foreignOnly)) {
+          points.push([n.lat, n.lon, n.advert_count || 1]);
+        }
+      }
+    }
+    if (!points.length) {
+      if (heatLayer) { heatLayer.remove(); heatLayer = null; window._meshcoreHeatLayer = null; }
       return;
     }
-    const points = nodes
-      .filter(n => n.lat != null && n.lon != null)
-      .map(n => {
-        const weight = n.advert_count || 1;
-        return [n.lat, n.lon, weight];
-      });
-    if (!points.length || typeof L.heatLayer !== 'function') return;
-    var savedOpacity = parseFloat(localStorage.getItem('meshcore-heatmap-opacity'));
-    if (isNaN(savedOpacity)) savedOpacity = 0.25;
     // Update existing layer data without recreating (avoids opacity flash)
     if (heatLayer) {
       heatLayer.setLatLngs(points);
       return;
     }
+    if (typeof L.heatLayer !== 'function') return;
+    var savedOpacity = parseFloat(localStorage.getItem('meshcore-heatmap-opacity'));
+    if (isNaN(savedOpacity)) savedOpacity = 0.25;
     heatLayer = L.heatLayer(points, {
       radius: 25, blur: 15, maxZoom: 14, minOpacity: 0.05,
       gradient: { 0.2: '#0d47a1', 0.4: '#1565c0', 0.6: '#42a5f5', 0.8: '#ffca28', 1.0: '#ff5722' }
+    });
+    heatLayer.on('remove', function () {
+      // Leaflet.heat leaves its queued redraw pointing at the detached map.
+      L.Util.cancelAnimFrame(this._frame);
+      this._frame = null;
     });
     // Set opacity on canvas BEFORE it's visible — hook the 'add' event
     heatLayer.on('add', function() {
@@ -2790,10 +2862,11 @@
       console.warn('[map] L.markerClusterGroup not loaded — clustering disabled');
       return null;
     }
-    return L.markerClusterGroup({
+    const group = L.markerClusterGroup({
       chunkedLoading: true,
       chunkInterval: 100,
       chunkDelay: 25,
+      chunkProgress(done, total) { group._chunkPending = done < total; },
       removeOutsideVisibleBounds: true,
       maxClusterRadius: 60,
       spiderfyOnMaxZoom: true,
@@ -2805,6 +2878,7 @@
       animateAddingMarkers: false,
       iconCreateFunction: makeClusterIcon,
     });
+    return group;
   }
 
   function makeClusterIcon(cluster) {

@@ -114,6 +114,7 @@ func routeDescriptions() map[string]routeMeta {
 		"POST /api/admin/notifications/push-relay":             {Summary: "Enroll the analyzer with a push relay (admin)", Description: "Body {relayOrigin}: a preset's origin or any HTTPS relay origin. When the server configuration locks the origin, relayOrigin may be omitted and otherwise must match it. 400 without a relay or for a non-HTTPS origin. Proves control of the configured public HTTPS origin. Requires the admin session and CSRF token.", Tag: "users", Session: true},
 		"PUT /api/admin/notifications/push-relay":              {Summary: "Pause or resume push delivery (admin)", Description: "Set paused to true or false. Keeps the relay enrollment and device links. Requires the admin session and CSRF token.", Tag: "users", Session: true},
 		"DELETE /api/admin/notifications/push-relay":           {Summary: "Disconnect the push relay (admin)", Description: "For self-service enrollments, revokes the analyzer at the relay and removes its local push state. Requires the admin session and CSRF token.", Tag: "users", Session: true},
+		"GET /api/admin/notifications/pushover":                {Summary: "Pushover status (admin)", Description: "Read-only. Returns {state, connect?, users, queued, sent30d, maxPerMonth?, lastSentAt?}. state is configured, not_configured (no userManagement.notifications.pushover) or notifications_disabled. users counts active users with Pushover on, queued the unexpired messages waiting, sent30d the messages sent in the last 30 days against maxPerMonth. lastSentAt is the newest send in the kept log (about 32 days), omitted without one. connect is true when a subscription code offers Connect Pushover. Never returns the token or user keys.", Tag: "users", Session: true},
 		"GET /api/push-relay/enrollment-proof":                 {Summary: "Verify public analyzer control during push relay enrollment", Description: "During an active enrollment only, returns a signature binding the requesting relay's origin to its unpadded base64url-encoded 32-byte challenge (see docs/specs/2026-11-22-push-relay-contract.md).", Tag: "users", QueryParams: []paramMeta{{Name: "challenge", Type: "string"}}},
 		"GET /api/admin/stats":                                 {Summary: "User figures for the admin overview (admin)", Description: "Accounts by status, active admins, pending accounts older than 24 hours (stuckPending), bouncing addresses, registrations in 7 and 30 days and per UTC day for 30 days (newPerDay, oldest first), users active in 7 and 30 days, logins and failed logins in 24 hours, mail sent in 7 days by latest delivery status (mail7d), accounts with 5 or more failed logins in 24 hours (guessing: [{userId, displayName, failed}]), and mailDeliveryStatus: false when the provider (smtp) cannot report delivery events, so mail counts only as sent.", Tag: "users", Session: true},
 		"POST /api/admin/mail/test":                            {Summary: "Send a test mail to your own address (admin)", Description: "Sends a fixed test mail to the calling admin's own address through the configured provider; the address is never a parameter and any body is ignored. 200 {ok: true, provider, messageId}; 502 {ok: false, provider, error} with the provider's error text, addresses redacted. Recorded in the mail log with purpose test and as a mail.test audit row with detail {provider, result: ok|failed}. 401 not logged in, 403 not an admin or CSRF failure, 429 above 3 test mails per admin and per IP address per 10 minutes (Retry-After in seconds).", Tag: "users", Session: true},
@@ -134,10 +135,16 @@ func routeDescriptions() map[string]routeMeta {
 		"POST /api/mail/postal/webhook":                        {Summary: "Postal message-event webhook", Description: "Authenticated with HTTP Basic auth whose password is userManagement.mail.webhookSecret (put it in the webhook URL: https://postal:<secret>@host/api/mail/postal/webhook). Registered only when mail.provider is postal and the secret is set.", Tag: "users"},
 
 		// Node notifications (user management, part E)
-		"GET /api/account/notifications":                             {Summary: "Get own notification settings", Description: "Returns {enabled, events, availableEvents, externalLabel, watches: [{pubkey, name, known, createdAt}], limits: {maxWatches, perUserPerDay, mailsLast24h}}. node.external and externalLabel appear only when notifications.externalAlerts is configured. A configured push relay adds pushRelay: {relayOrigin, analyzerId, contractVersion, platforms}. enabled controls email delivery. Creates the default settings (on, node.offline and node.battery) on first use. known is false once the node left the analyzer database. Registered only when userManagement.notifications.enabled.", Tag: "users", Session: true},
+		"GET /api/account/notifications":                             {Summary: "Get own notification settings", Description: "Returns {enabled, events, availableEvents, externalLabel, watches: [{pubkey, name, known, createdAt}], limits: {maxWatches, perUserPerDay, mailsLast24h}}. node.external and externalLabel appear only when notifications.externalAlerts is configured. A configured push relay adds pushRelay: {relayOrigin, analyzerId, contractVersion, platforms}. A configured Pushover adds pushover: {subscribe?, configured, enabled, keyHint?, validatedAt?}; subscribe is true when Connect Pushover is offered. enabled controls email delivery. Creates the default settings (on, node.offline and node.battery) on first use. known is false once the node left the analyzer database. Registered only when userManagement.notifications.enabled.", Tag: "users", Session: true},
 		"PUT /api/account/notifications":                             {Summary: "Change own notification settings", Description: "Body {enabled, events}. events from node.offline, node.battery, node.external (when externalAlerts is configured) and, for admins, foreign.new and observer.offline; for everyone observer.offline.own (mails about the observers bound to the caller's own MQTT login, offered when userManagement.observerLogins is enabled). Answers the GET body. 400 unknown event type or node.external without externalAlerts, 403 an admin event chosen by a non-admin. Events left out lose their stored state, so choosing them again starts without a mail.", Tag: "users", Session: true},
 		"PUT /api/account/notifications/devices/{installationID}":    {Summary: "Link or renew a push device", Description: "Body {proof}, issued by the configured relay for this installation and analyzer. Requires an active account and CSRF. Returns 200 {subscription_id, status, expires_at}. Replay the same proof after an ambiguous failure. 409 for a binding conflict or device limit, 410 for an expired proof, 429 for relay throttling, and 503 for temporary unavailability. Registered when a push relay is configured.", Tag: "users", Session: true},
 		"DELETE /api/account/notifications/devices/{installationID}": {Summary: "Stop push on a device", Description: "Disables only the caller's binding for this installation and queues relay revocation. Requires an active account and CSRF. Returns 204, including when the caller has no binding. Registered when a push relay is configured.", Tag: "users", Session: true},
+		"PUT /api/account/notifications/pushover":                    {Summary: "Save a Pushover user key, or turn Pushover on or off", Description: "Body {userKey?, enabled?}. A new userKey is checked with Pushover, saved and turned on; 400 for a malformed or unknown key, 502 when Pushover is unreachable, 429 above 10 key checks and tests per hour. enabled alone turns a saved key on or off (409 without one). Returns the notification state. Requires an active account and CSRF. Registered only when notifications.pushover is configured.", Tag: "users", Session: true},
+		"DELETE /api/account/notifications/pushover":                 {Summary: "Remove the Pushover user key", Description: "Removes the key and queued messages. Returns the notification state. Requires CSRF. Registered only when notifications.pushover is configured.", Tag: "users", Session: true},
+		"POST /api/account/notifications/pushover/test":              {Summary: "Send a Pushover test message", Description: "Sends one message to the saved key now; 204 when Pushover accepted it, 409 without a key that is on, 400 when Pushover rejects the key (then turned off), 429 after notifications.perUserPerDay Pushover messages to the caller in 24 hours, 503 at the monthly cap. Counts toward the cap and the caller's daily limit. Requires CSRF. Registered only when notifications.pushover is configured.", Tag: "users", Session: true},
+		"POST /api/account/notifications/pushover/subscribe":         {Summary: "Start Connect Pushover", Description: "Returns {url}: the pushover.net subscription page, with return links carrying a one-time token for the caller, valid 15 minutes. Requires CSRF. Registered only when notifications.pushover.subscriptionCode is set.", Tag: "users", Session: true},
+		"GET /api/account/notifications/pushover/subscribed/{token}": {Summary: "Return from a Pushover subscription", Description: "pushover.net sends the browser here with pushover_user_key. Needs the session of the user who started, and that user's unused token; checks the key with Pushover, saves it, and redirects (303) to #/account?section=notifications&pushover=connected, or pushover=expired, busy or failed. Without a session it redirects to #/account/login?pushover=signin. busy (key checks rate-limited) leaves the token unused, so the same link works again within its 15 minutes. An empty key with pushover_unsubscribed=1 removes the saved key if it equals pushover_unsubscribed_user_key, then pushover=disconnected.", Tag: "users", QueryParams: []paramMeta{{Name: "pushover_user_key", Type: "string"}}},
+		"GET /api/account/notifications/pushover/subscribe-failed":   {Summary: "Return from a cancelled Pushover subscription", Description: "Redirects (303) to #/account?section=notifications&pushover=cancelled.", Tag: "users"},
 		"PUT /api/account/notifications/watches/{pubkey}":            {Summary: "Watch a node", Description: "Answers the GET body. 400 when pubkey is not 64 hex characters, 404 when the node is not in the analyzer database, 409 when userManagement.notifications.maxWatchesPerUser nodes are watched. Watching a watched node is 200.", Tag: "users", Session: true},
 		"DELETE /api/account/notifications/watches/{pubkey}":         {Summary: "Stop watching a node", Description: "Answers the GET body; removing a node that is not watched is 200. 400 when pubkey is not 64 hex characters.", Tag: "users", Session: true},
 		"POST /api/account/notifications/watch-my-nodes":             {Summary: "Watch the synced My nodes", Description: "Copies the pubkeys of the caller's synced meshcore-my-nodes setting into the watch list, up to the limit. Answers {added, already, skipped, account}; skipped counts malformed keys, nodes not in the analyzer database and nodes over the limit; account is the GET body.", Tag: "users", Session: true},
@@ -190,7 +197,16 @@ func routeDescriptions() map[string]routeMeta {
 			Description: "Battery voltage history from observer_metrics for the exact stored pubkey. The node lookup does not normalize case or validate hex; unknown keys return 404. Observer IDs are matched in lowercase or uppercase. Samples with non-null battery_mv in the lookback window are sorted oldest first. With no samples, samples is [], latest_mv and latest_ts are null, and status is unknown. Errors use application/json objects with an error string: 404 (node not found), or 500 for node/history database query failures.",
 			QueryParams: []paramMeta{{Name: "days", Type: "integer", Description: "Lookback in whole days, 1 through 365. Defaults to 7 when omitted, invalid, non-positive or above 365; values are not clamped."}},
 		},
-		"GET /api/nodes/search":             {Summary: "Search nodes", Description: "Search nodes by name or public key prefix.", Tag: "nodes", QueryParams: []paramMeta{{Name: "q", Description: "Search query", Type: "string", Required: true}}},
+		"GET /api/nodes/search": {Summary: "Search nodes", Description: "Search nodes by name or public key prefix.", Tag: "nodes", QueryParams: []paramMeta{{Name: "q", Description: "Search query", Type: "string", Required: true}}},
+		"GET /api/nodes/neighbor-rank": {Summary: "Neighbour-count leaderboard", Tag: "nodes", Response: schemaRef("NeighborRankResponse"),
+			Description: "Nodes ranked by all-time distinct neighbor_edges count, the same rank the Reach page's Rank card shows. Population: nodes with a nodes row and at least one edge that are visible (not blacklisted, name not hidden, inside geo_filter); only edges whose both ends are 64-hex pubkeys count. Ties share a rank (1, 1, 3). q and role narrow the list but never renumber it. This is a historical neighbour count, not radio quality. 503 when the degree snapshot is unavailable; 400 for a bad parameter.",
+			QueryParams: []paramMeta{
+				{Name: "q", Type: "string", Description: "Case-insensitive name substring or pubkey prefix, max 64 characters."},
+				{Name: "role", Type: "string", Description: "One of repeater, room, companion, sensor."},
+				{Name: "offset", Type: "integer", Description: "Entries to skip, 0 through 1000000. Default 0."},
+				{Name: "limit", Type: "integer", Description: "Page size, 1 through 200. Default 50."},
+				{Name: "focus", Type: "string", Description: "64-hex pubkey (case-insensitive); anything else is 400. When that node is in the filtered list, offset is ignored and the limit-aligned page containing it is returned. Otherwise offset applies."},
+			}},
 		"GET /api/nodes/reported":           {Summary: "Repeaters known only from their reported name", Description: "Repeaters that told a mobile companion their own name (client_node_names, ANON_REQ_TYPE_OWNER) have no row in nodes or inactive_nodes, and were heard directly at least once (a discover or advert reception). 404 when clientRxCoverage is disabled. Each carries its reception counts and, when companions heard it directly from at least `method.min_spots` spots at least `method.min_spread_m` apart, an `estimate`: a SNR-weighted centroid of those spots with `radius_m` (never below `method.min_radius_m`). The estimate is where companions stood, weighted, not a measured position. Cached for 5 minutes.", Tag: "nodes"},
 		"GET /api/nodes/declared-regions":   {Summary: "Every repeater's declared flood regions", Description: "One entry per repeater with a declared-regions answer (node_declared_regions, ANON_REQ_TYPE_REGIONS), newest answer per repeater: `regions` are the flood-allowed named regions without `#`, `wildcard` is true when the repeater also floods unscoped packets (`*`), `truncated` when the reply was cut off. The same answer as `declared_regions` on /api/nodes, in one response, for a mobile client choosing the flood scope of what it sends. Empty when this instance carries no declared source. Cached for 30 seconds.", Tag: "nodes"},
 		"GET /api/nodes/bulk-health":        {Summary: "Bulk node health", Description: "Returns health status for all nodes in one call.", Tag: "nodes"},
@@ -203,6 +219,8 @@ func routeDescriptions() map[string]routeMeta {
 			QueryParams: []paramMeta{
 				{Name: "days", Description: "Lookback window in days (default 7, clamped 1-365)", Type: "integer"},
 			}},
+		"GET /api/nodes/{pubkey}/reach": {Summary: "Get observed node reach", Description: "Directional links and direct observers for a 64-character hex public key. The observation scan is capped at 200,000 matching receptions and excludes TX reports. Neighbor degree and rank use all-time edges. Returns 400 for a malformed key, 404 for an unknown or hidden node, 429 with Retry-After when a cold report must be retried, or 500 when report computation fails.", Tag: "nodes",
+			QueryParams: []paramMeta{{Name: "days", Type: "integer", Description: "Lookback in days. Missing or non-integer values use 7. Parsed integers are clamped to 1–30."}}, Response: schemaRef("NodeReachResponse")},
 		"GET /api/nodes/{pubkey}/neighbors": {Summary: "Get node neighbors", Description: "Returns the queried node's first-hop neighbors with affinity scores and observation metadata (count, SNR, distance, observers). Ambiguous edges carry candidate pubkeys.", Tag: "nodes", Response: schemaRef("NodeNeighborsResponse")},
 
 		"GET /api/nodes/clock-skew": {Summary: "Fleet clock-skew summaries", Description: "Returns an array of clock-skew summaries for nodes with available data, enriched with nodeName/nodeRole when known. Fleet rows omit samples, recentHashEvidence and calibrationSummary; use the single-node endpoint for that detail. Returns an empty array when no store or no clock-skew data is available.", Tag: "nodes", Response: schemaRef("FleetClockSkewResponse"),
@@ -247,8 +265,14 @@ func routeDescriptions() map[string]routeMeta {
 			}},
 
 		// Analytics
-		"GET /api/analytics/roles":           {Summary: "Node roles and clock-skew statistics", Description: "Groups this instance's cached node roster by role. Query parameters do not filter the result. Results may lag newly loaded data. An unavailable store or empty roster returns totalNodes: 0 and roles: []. Responses use Cache-Control: no-store.", Tag: "analytics", Response: schemaRef("RoleAnalyticsResponse")},
-		"GET /api/analytics/rf":              {Summary: "RF analytics", Description: "SNR/RSSI distributions and statistics.", Tag: "analytics"},
+		"GET /api/analytics/roles": {Summary: "Node roles and clock-skew statistics", Description: "Groups this instance's cached node roster by role. Query parameters do not filter the result. Results may lag newly loaded data. An unavailable store or empty roster returns totalNodes: 0 and roles: []. Responses use Cache-Control: no-store.", Tag: "analytics", Response: schemaRef("RoleAnalyticsResponse")},
+		"GET /api/analytics/rf":    {Summary: "RF analytics", Description: "SNR/RSSI distributions and statistics.", Tag: "analytics"},
+		"GET /api/analytics/observer-comparison": {
+			Summary: "Compare receivers with a reference observer", Tag: "analytics",
+			Description: "Distinct received transmissions during the last 24 hours. Regions share a reference snapshot for up to 30 seconds. Cold comparisons and Reach reports share two scan slots and eight queue places. A full queue or a three-second wait without a slot returns HTTP 429 with Retry-After. Shared counts include transmissions with missing SNR. snrDelta is the mean peer minus reference SNR in dB over snrPairs shared transmissions with both measurements, averaging each receiver's repeated receptions first. Returns an empty peers array when only the reference is visible.",
+			QueryParams: []paramMeta{{Name: "ref", Type: "string", Required: true, Description: "Reference observer ID."}, {Name: "region", Type: "string", Description: "Optional comma-separated IATA codes for peers. The reference is independent of this filter."}},
+			Response:    schemaRef("ObserverComparisonResponse"),
+		},
 		"GET /api/analytics/topology":        {Summary: "Network topology", Description: "Hop-count distribution and route analysis.", Tag: "analytics"},
 		"GET /api/analytics/channels":        {Summary: "Channel analytics", Description: "Message counts and activity per channel.", Tag: "analytics"},
 		"GET /api/analytics/distance":        {Summary: "Distance analytics", Description: "Geographic distance calculations between nodes.", Tag: "analytics"},
@@ -292,6 +316,7 @@ func routeDescriptions() map[string]routeMeta {
 		"GET /api/planner/relay":     {Summary: "Best relay site between two points", Description: "Opt-in (config planner.enabled). Direct A-B link plus ranked relay options among known repeaters and open terrain in the corridor, each with both legs' clearance and profiles. 202 while computing: re-poll the same URL.", Tag: "map"},
 		"GET /api/planner/viewshed":  {Summary: "Theoretical reach of one candidate repeater site", Description: "Opt-in (config planner.enabled). For site=lat,lon (near a known node) at h metres (default planner.newAntennaM) within range km (one of the planner's ranges, default planner.defaultRangeKm): a grid of cells over bbox [s,w,n,e], row 0 north, row-major, base64 in cells, one byte per cell: low nibble the Users class 1-5 (handheld reach curve planner.userReach, lowered in deep terrain shadow), high nibble the Repeaters class 1-3 (blocked below -20% first-Fresnel clearance, slightly blocked -20% to 0%, line of sight 0% or more, for a receiver at rx metres, default planner.existingAntennaM), 0 for no data. links lists the known repeaters within range (rooms, stale repeaters and repeaters within 100 m of the site excluded), nearest first, with the site-to-repeater link at h and rx (no elev_m profile). truncated is true only when the 300-node cap may have dropped a repeater within range. 202 while computing: re-poll the same URL.", Tag: "map"},
 		"GET /api/planner/coverage":  {Summary: "Repeater backbone plan for an area", Description: "Opt-in (config planner.enabled). For bbox s,w,n,e (each side at most config planner.maxAreaKm, 100 km by default, settable from 20 to 250; must contain known repeaters) suggests up to sites=N new repeater sites, greedily minimising backbone components, then single points of failure, then maximising repeaters reached. 202 while computing: re-poll the same URL.", Tag: "map"},
+		"GET /api/ducting":           {Summary: "Tropospheric ducting forecast grid", Description: "Opt-in (config ducting.enabled; 404 otherwise). Per grid cell and forecast hour: duct class (0 no data, 1 normal, 2 super-refraction, 3 elevated duct, 4 surface-based duct), lowest trapped frequency in MHz, duct base and top in m above ground, strength x10, min dN/dh (g) and mean dN/dh over the lowest 1.5 km (n, N/km, the quantity the map is coloured by; over the available depth down to 1 km where the model's levels stop lower, 0 = no data), computed from Open-Meteo pressure-level forecasts. status is pending until the first refresh (or while no cells are known); a forecast is reported expired one hour after its last time. ok responses may be cached for 5 minutes.", Tag: "map"},
 		"GET /api/elevation/profile": {Summary: "Terrain elevation along route legs", Description: "Opt-in (config los.enabled). Query pts is a flat comma list lat1,lon1,lat2,lon2,... of 2-16 points; legs[i] is pts[i] to pts[i+1] with distance_km (great-circle) and elev_m, terrain heights in metres evenly spaced along the great circle (about one per 90 m, 64-600, as /api/planner/profile samples a leg), or error too_long (leg over 300 km), unknown_point (endpoint is not a known node), too_many_tiles (the request would load more than 16 terrain tiles), upstream (a terrain tile could not be loaded; retry later) or no_terrain (no terrain data there). Terrain is the planner's SRTM tiles (config terrain block), held in memory; source names it for attribution. Every point must be a known node position. 202 with {state, progress, retry_after_s} while tiles download: re-poll the same URL. 404 when disabled, 400 on bad pts, 429 with Retry-After when the request would start more tile downloads than the client's per-IP allowance.", Tag: "map"},
 		"GET /api/meshmap/owners":    {Summary: "Repeater owners and managers from meshmap", Description: "Fork-local, opt-in (config meshmapOwners.enabled and meshmapOwners.secret). Who claimed which node on meshmap.radio-actief.be, from its partner claims feed, refreshed every meshmapOwners.refreshMinutes (default 60) and replaced as a whole on every fetch. Per node (lower-case pubkey): owner (null when none) and managers, each with a name that is empty when the person hides it. People who do not share with partner tools are absent. fetchedAt is null before the first successful fetch; source is the meshmap base URL. 404 when the feature is off.", Tag: "nodes"},
 		"GET /api/rf-params":         {Summary: "LoRa RF parameters per node", Description: "Opt-in (config rfParams.nodesUrl, issue #1268). Frequency, SF, bandwidth and coding rate the MeshCore map holds for the nodes this instance knows, keyed by lower-case pubkey, limited to adverts within rfParams.maxAgeDays (default 7). Also returns the named presets and fetched_at, the time of the last successful map fetch (null before the first one), and deviations: the nodes whose frequency, SF or bandwidth differs from a setting that more than half of the nodes within rfParams.compareRadiusKm (default 50) on the same band share, the node itself counted, with that majority and the counts. Frequencies within a quarter of the bandwidth count as the same channel. enabled is false when the feature is off.", Tag: "nodes"},
@@ -304,6 +329,8 @@ func routeDescriptions() map[string]routeMeta {
 // would otherwise be nested untyped map literals (AGENTS.md).
 type openAPISchema struct {
 	Type                 string                   `json:"type"`
+	Format               string                   `json:"format,omitempty"`
+	Pattern              string                   `json:"pattern,omitempty"`
 	Description          string                   `json:"description,omitempty"`
 	Nullable             bool                     `json:"nullable,omitempty"`
 	Enum                 []string                 `json:"enum,omitempty"`
@@ -342,6 +369,20 @@ func componentSchemas() map[string]interface{} {
 		return m
 	}
 	return map[string]interface{}{
+		"ObserverComparisonResponse": openAPISchema{
+			Type: "object", Required: []string{"referenceTotal", "peers"},
+			Properties: map[string]openAPISchema{
+				"referenceTotal": {Type: "integer"},
+				"peers": {Type: "array", Items: &openAPISchema{
+					Type: "object", Required: []string{"id", "name", "total", "shared", "snrPairs", "snrDelta"},
+					Properties: map[string]openAPISchema{
+						"id": {Type: "string"}, "name": {Type: "string"},
+						"total": {Type: "integer"}, "shared": {Type: "integer"},
+						"snrPairs": {Type: "integer"}, "snrDelta": {Type: "number", Nullable: true},
+					},
+				}},
+			},
+		},
 		"ConfigAreasResponse": openAPISchema{
 			Type: "array", Items: &openAPISchema{
 				Type: "object", Required: []string{"key", "label"},
@@ -349,6 +390,25 @@ func componentSchemas() map[string]interface{} {
 					"key":   {Type: "string", Description: "Area configuration map key, preserved verbatim."},
 					"label": {Type: "string", Description: "Non-empty configured display label, preserved verbatim."},
 				},
+			},
+		},
+		"NeighborRankResponse": openAPISchema{
+			Type: "object", Required: []string{"entries", "total", "offset", "ranked", "snapshot_at"},
+			Properties: map[string]openAPISchema{
+				"entries": {Type: "array", Description: "One page, never null.", Items: &openAPISchema{
+					Type: "object", Required: []string{"rank", "pubkey", "name", "role", "neighbors"},
+					Properties: map[string]openAPISchema{
+						"rank":      {Type: "integer", Description: "Placement in the whole visible population; ties share it (1, 1, 3)."},
+						"pubkey":    {Type: "string", Description: "Lowercase hex."},
+						"name":      {Type: "string", Description: "Empty when the node has no nodes row."},
+						"role":      {Type: "string", Description: "Empty when unknown."},
+						"neighbors": {Type: "integer", Description: "All-time distinct neighbours."},
+					},
+				}},
+				"total":       {Type: "integer", Description: "Entries matching q and role, before paging."},
+				"offset":      {Type: "integer", Description: "Offset of entries[0] in the filtered list: the requested offset, or the focus page's."},
+				"ranked":      {Type: "integer", Description: "Size of the visible ranked population."},
+				"snapshot_at": {Type: "string", Description: "RFC3339 UTC time of the degree snapshot (refreshed at most every 60 s)."},
 			},
 		},
 		"ConfigAreaPolygonsResponse": openAPISchema{
@@ -569,6 +629,49 @@ func componentSchemas() map[string]interface{} {
 				"ambiguous":      map[string]interface{}{"type": "boolean"},
 				"unresolved":     map[string]interface{}{"type": "boolean"},
 				"candidates":     map[string]interface{}{"type": "array", "items": schemaRef("CandidateEntry")},
+			},
+		},
+		"NodeReachResponse": openAPISchema{
+			Type: "object", Required: []string{"node", "window", "reliable_tokens", "importance", "direct_observers", "links"},
+			Properties: map[string]openAPISchema{
+				"node": {
+					Type: "object", Required: []string{"pubkey", "name", "role", "lat", "lon", "first_seen"},
+					Properties: map[string]openAPISchema{
+						"pubkey": {Type: "string"}, "name": {Type: "string"}, "role": {Type: "string"},
+						"lat": {Type: "number", Nullable: true}, "lon": {Type: "number", Nullable: true},
+						"first_seen":          {Type: "string", Description: "Empty when unknown."},
+						"default_scope":       {Type: "string", Description: "Scope inferred from observed adverts, when available."},
+						"configured_scope":    {Type: "string", Description: "Confirmed scope read back from the node, when available."},
+						"configured_scope_at": {Type: "string", Description: "Time of the confirmed scope reading, when available."},
+					},
+				},
+				"window": {Type: "object", Required: []string{"days", "since"}, Properties: map[string]openAPISchema{
+					"days":  {Type: "integer", Description: "Lookback after clamping to 1–30 days."},
+					"since": {Type: "string", Format: "date-time", Description: "Inclusive UTC cutoff used to select observations. Retained history and the scan cap can limit the evidence available."},
+				}},
+				"reliable_tokens": {Type: "array", Items: &openAPISchema{Type: "string", Pattern: "^([0-9A-F]{2}){1,3}$"}, Description: "Sorted 1-, 2- or 3-byte uppercase hex prefixes that resolve uniquely to this node among relay-capable nodes."},
+				"importance": {Type: "object", Required: []string{"neighbor_degree", "degree_rank", "nodes_with_edges", "relay_observations", "bidirectional_links", "direct_observers"}, Properties: map[string]openAPISchema{
+					"neighbor_degree":     {Type: "integer", Description: "All-time neighbor degree."},
+					"degree_rank":         {Type: "integer", Description: "All-time degree rank. Ties share a rank and zero means unranked."},
+					"nodes_with_edges":    {Type: "integer", Description: "Size of the ranked population."},
+					"relay_observations":  {Type: "integer", Description: "Eligible observations in the window with this node in the path."},
+					"bidirectional_links": {Type: "integer"}, "direct_observers": {Type: "integer"},
+				}},
+				"direct_observers": {Type: "array", Items: &openAPISchema{Type: "object", Required: []string{"pubkey", "name", "count", "avg_snr", "lat", "lon", "distance_km"}, Properties: map[string]openAPISchema{
+					"pubkey": {Type: "string"}, "name": {Type: "string"}, "count": {Type: "integer"},
+					"avg_snr": {Type: "number", Nullable: true, Description: "Mean reported SNR in dB, or null without a reading."},
+					"lat":     {Type: "number", Nullable: true}, "lon": {Type: "number", Nullable: true},
+					"distance_km": {Type: "number", Nullable: true, Description: "Distance between reported positions, or null if either is missing."},
+				}}},
+				"links": {Type: "array", Items: &openAPISchema{Type: "object", Required: []string{"pubkey", "name", "role", "lat", "lon", "we_hear", "they_hear", "bottleneck", "bidir", "distance_km"}, Properties: map[string]openAPISchema{
+					"pubkey": {Type: "string"}, "name": {Type: "string"}, "role": {Type: "string"},
+					"lat": {Type: "number", Nullable: true}, "lon": {Type: "number", Nullable: true},
+					"we_hear":     {Type: "integer", Description: "Attributed incoming hop occurrences from this neighbor to the node."},
+					"they_hear":   {Type: "integer", Description: "Attributed outgoing hop occurrences from the node to this neighbor."},
+					"bottleneck":  {Type: "integer", Description: "The smaller directional count."},
+					"bidir":       {Type: "boolean", Description: "Both directions have observations."},
+					"distance_km": {Type: "number", Nullable: true, Description: "Distance between reported positions, or null if either is missing."},
+				}}},
 			},
 		},
 		"NodeNeighborsResponse": map[string]interface{}{

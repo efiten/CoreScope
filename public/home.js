@@ -69,13 +69,20 @@
     }
     _themeRefreshHandler = function() {
       if (!localStorage.getItem(PREF_KEY)) showChooser(container);
-      else renderHome(container);
+      else {
+        const refresh = container.querySelector('#homeHealth.visible')?.refreshHealth;
+        const journey = container.querySelector('#homeJourney.visible');
+        renderHome(container);
+        if (refresh) refresh();
+        if (journey) container.querySelector('#homeJourney').replaceWith(journey);
+      }
     };
     window.addEventListener('theme-refresh', _themeRefreshHandler);
   }
 
   function showChooser(container) {
     _healthGen++;
+    removeMiniMap(); // its container goes with the page content
     container.innerHTML = `
       <section class="home-chooser">
         <h1>Welcome to ${escapeHtml(window.SITE_CONFIG?.branding?.siteName || 'CoreScope')}</h1>
@@ -105,6 +112,7 @@
     const homeCfg = window.SITE_CONFIG?.home || null;
     const siteName = window.SITE_CONFIG?.branding?.siteName || 'CoreScope';
 
+    removeMiniMap(); // its container goes with the page content
     container.innerHTML = `
       <section class="home-hero">
         <svg class="home-hero-logo" xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" aria-hidden="true" focusable="false"><path d="M540 100 A 30 30 0 1 0 540 160" fill="none" stroke="var(--logo-accent)" stroke-width="8" opacity="1.00"/>
@@ -273,11 +281,20 @@
     }
   }
 
+  // Every path that drops the mini-map comes through here: the tile-sync
+  // record (nodes.js _applyTilesToNodeMap) goes first, then the Leaflet map.
+  function removeMiniMap() {
+    if (!miniMap) return;
+    if (typeof window.__mcNodeTileSyncUnregister === 'function') window.__mcNodeTileSyncUnregister(miniMap);
+    window.MC_safeRemoveMap(miniMap);
+    miniMap = null;
+  }
+
   function destroy() {
     _healthGen++;
     clearTimeout(searchTimeout);
     if (searchAbort) { searchAbort.abort(); searchAbort = null; }
-    if (miniMap) { window.MC_safeRemoveMap(miniMap); miniMap = null; }
+    removeMiniMap();
     if (_themeRefreshHandler) { window.removeEventListener('theme-refresh', _themeRefreshHandler); _themeRefreshHandler = null; }
   }
 
@@ -451,17 +468,21 @@
   }
 
   // ==================== HEALTH DETAIL ====================
-  async function loadHealth(pubkey) {
+  async function loadHealth(pubkey, previousRequest) {
     const card = document.getElementById('homeHealth');
     const journey = document.getElementById('homeJourney');
     if (!card) return;
     const gen = ++_healthGen;
+    removeMiniMap(); // its container goes with the card's content
     card.innerHTML = '<p style="color:var(--text-muted);padding:12px">Loading…</p>';
     card.classList.add('visible');
     if (journey) journey.classList.remove('visible');
 
     try {
-      const h = await api('/nodes/' + encodeURIComponent(pubkey) + '/health', { ttl: CLIENT_TTL.nodeHealth });
+      const request = previousRequest || api('/nodes/' + encodeURIComponent(pubkey) + '/health', { ttl: CLIENT_TTL.nodeHealth });
+      // A theme refresh reuses even an in-flight answer for this selection.
+      card.refreshHealth = () => loadHealth(pubkey, request);
+      const h = await request;
       if (gen !== _healthGen) return;
       const node = h.node || {};
       const stats = h.stats || {};
@@ -479,6 +500,7 @@
       const snrVal = stats.avgSnr;
       const snrLabel = snrQuality(snrVal).label;
 
+      removeMiniMap(); // its container goes with the card's content
       card.innerHTML = `
         <div class="health-banner ${color}">
           <span class="${status === 'healthy' ? 'status-ok' : status === 'degraded' ? 'status-warn' : 'status-err'}" aria-label="${status}">${status === 'healthy' ? '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-check-circle"/></svg>' : status === 'degraded' ? '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg>' : '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-x-circle"/></svg>'}</span>
@@ -528,26 +550,25 @@
 
       // Mini map
       if (hasLocation && typeof L !== 'undefined') {
-        if (miniMap) { miniMap.remove(); miniMap = null; }
         const mapEl = document.getElementById('healthMap');
         if (mapEl) {
           miniMap = L.map(mapEl, { zoomControl: false, attributionControl: false }).setView([node.lat, node.lon], 12);
-          // Follow the provider pick for the current theme; plain OSM if the
-          // shared tile module is absent.
-          const tileR = (typeof window.MC_resolveTile === 'function' && typeof window.MC_buildTileLayer === 'function')
-            ? window.MC_resolveTile(typeof window.MC_isDarkTheme === 'function' ? window.MC_isDarkTheme() : false) : null;
-          (tileR ? window.MC_buildTileLayer(tileR, { raster: true }) : L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png')).addTo(miniMap);
-          try {
-            const pane = tileR && tileR.invertFilter && miniMap.getPane('tilePane');
-            if (pane) pane.style.filter = tileR.invertFilter;
-          } catch (_e) {}
+          // The tile credit, before the tiles so the control sees them (#2441).
+          if (typeof window.MC_addAttribution === 'function') window.MC_addAttribution(miniMap, { compact: true });
+          // The shared helper (nodes.js) builds the pick for the current theme
+          // and keeps following it: a pick here or in another tab, a theme
+          // flip. Plain OSM if nodes.js is absent.
+          if (typeof window._applyTilesToNodeMap === 'function') window._applyTilesToNodeMap(miniMap);
+          else L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(miniMap);
           L.marker([node.lat, node.lon]).addTo(miniMap);
-          setTimeout(() => miniMap.invalidateSize(), 100);
+          // The map may be removed or replaced before the timer fires.
+          const m = miniMap;
+          setTimeout(() => { if (miniMap === m) m.invalidateSize(); }, 100);
         }
       }
 
       // Scroll to health card
-      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (!previousRequest) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
       // Timeline click/keyboard → journey
       card.querySelectorAll('.timeline-item').forEach(item => {
@@ -559,6 +580,7 @@
       });
     } catch (e) {
       if (gen !== _healthGen) return;
+      removeMiniMap();
       card.innerHTML = '<p style="color:var(--status-red, #ef4444);padding:12px">Failed to load node health.</p>';
     }
   }
