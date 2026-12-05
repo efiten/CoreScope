@@ -123,7 +123,7 @@ func (s *Server) handleNodeBattery(w http.ResponseWriter, r *http.Request) {
 	}
 	polled, temperatures, err := s.db.GetNodePollReadings(pubkey, since)
 	if err != nil {
-		writeError(w, 500, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	samples = mergeBatterySamples(samples, polled)
