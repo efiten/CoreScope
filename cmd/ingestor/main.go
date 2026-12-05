@@ -89,6 +89,7 @@ func main() {
 	}
 	defer store.Close()
 	log.Printf("SQLite opened: %s", cfg.DBPath)
+	startPollReadings(store, cfg) // fork-only (#2502 stopgap)
 
 	// Async backfill: path_json from raw_hex (#888) — must not block MQTT startup
 	store.BackfillPathJSONAsync()
@@ -1040,6 +1041,17 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 	// the scopes fetched via an OTA scope query. Like /status this is observer
 	// metadata (region-independent), so the per-source packet IATA filter below
 	// does not apply.
+	// Fork-only (#2502 stopgap): poll readings from listed observers. These
+	// leaves carry no raw packet, so they end here either way.
+	if isPollReadingsTopic(parts) {
+		if cfg.PollReadingsObserverAllowed(parts[2]) {
+			if n := handlePollReadings(store, tag, parts[2], msg, time.Now().UTC()); n > 0 {
+				log.Printf("MQTT [%s] poll readings from %.8s: %d stored", tag, parts[2], n)
+			}
+		}
+		return
+	}
+
 	if len(parts) >= 4 && parts[3] == "neighbors" {
 		handleNeighborsReport(store, tag, parts[2], msg)
 		// #2270/#2271: keep the report itself for the observer pages. A

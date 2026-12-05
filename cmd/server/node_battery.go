@@ -37,6 +37,11 @@ func (c *Config) CriticalBatteryMv() int {
 type NodeBatterySample struct {
 	Timestamp string `json:"timestamp"`
 	BatteryMv int    `json:"battery_mv"`
+	// Fork-only (#2502): where the sample came from, "self" or "poll", and
+	// for a poll sample the observer that polled and the reply's SNR.
+	Source     string   `json:"source,omitempty"`
+	ObserverID string   `json:"observer_id,omitempty"`
+	Snr        *float64 `json:"snr,omitempty"`
 }
 
 // nodeBatteryHistorySQL matches the observer ID in lowercase and in
@@ -116,8 +121,14 @@ func (s *Server) handleNodeBattery(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, r, err)
 		return
 	}
-	if samples == nil {
-		samples = []NodeBatterySample{}
+	polled, temperatures, err := s.db.GetNodePollReadings(pubkey, since)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	samples = mergeBatterySamples(samples, polled)
+	if temperatures == nil {
+		temperatures = []NodeTemperatureSample{}
 	}
 
 	low := s.cfg.LowBatteryMv()
@@ -141,12 +152,13 @@ func (s *Server) handleNodeBattery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, map[string]interface{}{
-		"public_key": strings.ToLower(pubkey),
-		"days":       days,
-		"samples":    samples,
-		"latest_mv":  latestMv,
-		"latest_ts":  latestTs,
-		"status":     status,
+		"public_key":   strings.ToLower(pubkey),
+		"days":         days,
+		"samples":      samples,
+		"temperatures": temperatures,
+		"latest_mv":    latestMv,
+		"latest_ts":    latestTs,
+		"status":       status,
 		"thresholds": map[string]interface{}{
 			"low_mv":      low,
 			"critical_mv": crit,
