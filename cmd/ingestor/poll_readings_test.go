@@ -257,3 +257,35 @@ func TestPollReadingsRetentionDays(t *testing.T) {
 		t.Errorf("configured = %d, want 7", d)
 	}
 }
+
+// A message from an observer that is not in pollReadings.observers is still
+// dropped, but logged at most once an hour per observer, so the operator can
+// see who is ready to be added.
+func TestPollRejectLogOncePerHourPerObserver(t *testing.T) {
+	var r pollRejectLog
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	if !r.due(pollObsUpper, t0) {
+		t.Fatal("first rejection must log")
+	}
+	if r.due(pollObsLower, t0.Add(30*time.Minute)) {
+		t.Fatal("same observer (any case) within the hour must not log again")
+	}
+	if !r.due(pollNodeA, t0.Add(30*time.Minute)) {
+		t.Fatal("another observer must log")
+	}
+	if !r.due(pollObsUpper, t0.Add(time.Hour)) {
+		t.Fatal("same observer after an hour must log again")
+	}
+}
+
+// The map stays bounded however many keys publish.
+func TestPollRejectLogBounded(t *testing.T) {
+	var r pollRejectLog
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < pollRejectLogMax+10; i++ {
+		r.due(fmt.Sprintf("%064x", i), t0)
+	}
+	if n := len(r.last); n > pollRejectLogMax {
+		t.Fatalf("map holds %d keys, max %d", n, pollRejectLogMax)
+	}
+}

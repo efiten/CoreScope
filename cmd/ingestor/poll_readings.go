@@ -138,6 +138,34 @@ func (s *Store) PruneOldPollReadings(days int) (int64, error) {
 	return n, nil
 }
 
+// pollRejectLogMax bounds pollRejectLog.last; at the cap the map is cleared,
+// which at worst logs a known observer once more.
+const pollRejectLogMax = 1000
+
+// pollRejectLog rate-limits the log line for readings from observers that are
+// not in pollReadings.observers: at most once an hour per observer, so the
+// operator sees who is ready to be added without one line per message.
+type pollRejectLog struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func (r *pollRejectLog) due(observerID string, now time.Time) bool {
+	key := strings.ToLower(observerID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t, ok := r.last[key]; ok && now.Sub(t) < time.Hour {
+		return false
+	}
+	if r.last == nil || len(r.last) >= pollRejectLogMax {
+		r.last = make(map[string]time.Time)
+	}
+	r.last[key] = now
+	return true
+}
+
+var pollRejected pollRejectLog
+
 // startPollReadings creates the history table and prunes it at startup and
 // daily. Does nothing when the feature is off.
 func startPollReadings(store *Store, cfg *Config) {
