@@ -1048,6 +1048,8 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 			if n := handlePollReadings(store, tag, parts[2], msg, time.Now().UTC()); n > 0 {
 				log.Printf("MQTT [%s] poll readings from %.8s: %d stored", tag, parts[2], n)
 			}
+		} else if cfg.PollReadings != nil && cfg.PollReadings.Enabled && pollRejected.due(parts[2], time.Now()) {
+			log.Printf("MQTT [%s] poll readings from %s ignored: not in pollReadings.observers", tag, parts[2])
 		}
 		return
 	}
