@@ -79,12 +79,6 @@ func (s *Store) StartNeighborEdgesBuilder(interval time.Duration, trust *packetp
 	if err := s.RefreshPrefixIndex(); err != nil {
 		log.Printf("[neighbor-build] initial prefix-index refresh error: %v", err)
 	}
-	// Prime the geo index (geo_hop.go) so the very first client
-	// reception with a 1-byte hop after startup can be resolved
-	// geographically.
-	if err := s.RefreshGeoIndex(); err != nil {
-		log.Printf("[neighbor-build] initial geo-index refresh error: %v", err)
-	}
 	for {
 		n, err := s.buildAndPersistNeighborEdges(trust)
 		if err != nil {
@@ -113,12 +107,6 @@ func (s *Store) StartNeighborEdgesBuilder(interval time.Duration, trust *packetp
 					log.Printf("[neighbor-build] prefix-index refresh error: %v", err)
 				}
 				n, err := s.buildAndPersistNeighborEdges(trust)
-				// Refresh the geo index alongside the other node-derived
-				// caches so a node's position update is reflected within
-				// a tick.
-				if geoErr := s.RefreshGeoIndex(); geoErr != nil {
-					log.Printf("[neighbor-build] geo-index refresh error: %v", geoErr)
-				}
 				dur := time.Since(start)
 				if err != nil {
 					log.Printf("[neighbor-build] tick error after %s: %v", dur, err)

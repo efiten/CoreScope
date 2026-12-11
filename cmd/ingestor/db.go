@@ -104,14 +104,8 @@ type Store struct {
 
 	stmtGetLegacyAdvertObservation *sql.Stmt
 
-	sampleIntervalSec int
-	backfillWg        sync.WaitGroup
-	// geoIdx holds the in-memory prefix→positioned-candidates index
-	// used to geographically resolve 1-byte client-reception hops (see
-	// geo_hop.go). Rebuilt on startup and once per neighbor-edges
-	// builder tick (60s), same cadence as prefixIdx/neighborGraph.
-	geoIdx geoIndexHolder
-
+	sampleIntervalSec      int
+	backfillWg             sync.WaitGroup
 	advertEvidenceComplete atomic.Bool // restored from durable migration status
 
 	// prefixIdx holds the prefix → pubkey index used by the
