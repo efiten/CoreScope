@@ -13,7 +13,7 @@ const ctx = vm.createContext({
   location: { origin: 'http://localhost' },
   registerPage() {},
   ROLE_COLORS: {}, HEALTH_THRESHOLDS: { infraSilentMs: 3600000, nodeSilentMs: 3600000 },
-  getNodeStatus() { return 'active'; }, getEffectiveHeardMs() { return NaN; },
+  getNodeStatus() { return 'active'; }, savedStatusFilter() { return 'all'; }, getEffectiveHeardMs() { return NaN; },
   groupRecentAdverts() { return []; },
   // fork-only: nodes.js tags node names with their locode (locode.js)
   locodeAttr() { return ''; },

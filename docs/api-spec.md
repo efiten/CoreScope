@@ -876,15 +876,13 @@ the observer.
 - Every observation of every flood packet in the window is read, not only the
   packet's longest path, so a relay on a shorter branch of the flood counts too.
 - A packet is attributed when the node's path prefix sits at exactly one index
-  across its observations, and either no other relay-capable node shares that
-  prefix, or the hop resolves to the node under a strict neighbor rule
-  (every earlier hop identified without a tiebreak, and exactly one candidate
-  is a `neighbor_edges` neighbor of the previous hop, or of the originator for
-  an advert) in at least one observation and to another node in none. The
-  server's resolved-path pick (affinity, GPS distance, advert count) is not
-  used, so the result is the same before and after a restart. Everything else
-  with the node's prefix is counted in `ambiguous` and left out; in practice
-  that is most packets with a colliding 1-byte path hash.
+  across its observations and certainly names the node: at least
+  `pathTrust.minHashBytesForMapping` bytes, no other known relay with the same
+  prefix, and none that was retired in the last 14 days. Everything else with the
+  node's prefix is counted in `ambiguous` and left out; in practice that is most
+  packets with a colliding 1-byte path hash.
+- A TRACE, a frame that could not be decoded and an advert with a bad signature are
+  skipped.
 - Size: for a busy repeater on a 1,669-node mesh over 7 days (2026-09-13)
   the response held 23,068 entries, 2.3 MB of JSON, 375 KB gzipped. `hash`
   and `timestamp` are 61% of the raw and 91% of the gzipped bytes; they stay
@@ -931,9 +929,11 @@ Per-node RF reach report (two-way link quality). Computes **directional** link c
 path adjacency (a flood path is recorded origin→observer, so in `[A,B]` B received
 A directly). A link is **bidirectional** when both directions have observations;
 the **bottleneck** (weaker direction) rates two-way stability. Read-only; bounded
-to a recent window. A 1-, 2- or 3-byte path prefix counts when it resolves uniquely
-to the node among relay-capable nodes. Prefixes shared by multiple candidates
-do not identify an individual relay.
+to a recent window. A path prefix counts when it certainly names one relay: at least
+`pathTrust.minHashBytesForMapping` bytes, no other known relay with the same prefix, and
+none that was retired in the last 14 days. Prefixes shared by multiple candidates
+do not identify an individual relay. A neighbour over 100 km away counts only when a
+path with 3-byte prefixes shows it or one of the two heard an advert of the other directly; `far_links_left_out` counts the others.
 
 The windowed links, relay counts and direct-observer signal averages exclude
 observations whose direction is `tx` before the scan cap. Other observers can
@@ -980,7 +980,8 @@ for the selected directions and window.
       "we_hear": number, "they_hear": number,
       "bottleneck": number, "bidir": boolean,
       "distance_km": number | null }
-  ]
+  ],
+  "far_links_left_out": number
 }
 ```
 
@@ -3262,16 +3263,17 @@ not being the same as "declared nothing"), which apply here identically.
 
 ## GET /api/resolve-hops
 
-Resolve path hop hex prefixes to node names with regional disambiguation.
+The nodes behind path hop hex prefixes. A hop has a name only when its node is
+certain: one relay has the prefix, no relay retired in the last 14 days shares
+it, and the prefix has at least `pathTrust.minHashBytesForMapping` bytes. Each
+prefix is looked up on its own: that a path visits a node once is not used. Nodes
+that are blacklisted or have a hidden name are left out.
 
 ### Query Parameters
 
-| Param       | Type   | Required | Description                              |
-|-------------|--------|----------|------------------------------------------|
-| `hops`      | string | yes      | Comma-separated hex hop prefixes         |
-| `observer`  | string | no       | Observer ID for regional context         |
-| `originLat` | number | no       | Origin latitude for distance-based disambiguation |
-| `originLon` | number | no       | Origin longitude                         |
+| Param  | Type   | Required | Description                      |
+|--------|--------|----------|----------------------------------|
+| `hops` | string | yes      | Comma-separated hex hop prefixes |
 
 ### Response `200`
 
@@ -3279,35 +3281,15 @@ Resolve path hop hex prefixes to node names with regional disambiguation.
 {
   "resolved": {
     "<hop>": {
-      "name":         string | null,
-      "pubkey":       string | null,
-      "ambiguous":    boolean | undefined,   // true if multiple candidates
-      "unreliable":   boolean | undefined,   // true if failed sanity check
-      "candidates":   [Candidate],
-      "conflicts":    [Candidate],
-      "globalFallback": boolean | undefined,
-      "filterMethod": string | undefined,    // "geo" | "observer"
-      "hopBytes":     number | undefined,    // for ambiguous entries
-      "totalGlobal":  number | undefined,
-      "totalRegional": number | undefined,
-      "filterMethods": [string] | undefined
+      "name":       string | null,        // null unless certain
+      "pubkey":     string | undefined,   // absent unless certain
+      "ambiguous":  boolean | undefined,  // true when known relays have the prefix but none is certain
+      "confidence": string,               // "unique_prefix" | "ambiguous" | "no_match"
+      "candidates": [                     // the known relays with this prefix
+        { "name": string, "pubkey": string, "lat": number | null, "lon": number | null }
+      ]
     }
-  },
-  "region": string | null
-}
-```
-
-**Candidate shape:**
-
-```jsonc
-{
-  "name":         string,
-  "pubkey":       string,
-  "lat":          number | null,
-  "lon":          number | null,
-  "regional":     boolean,
-  "filterMethod": string,
-  "distKm":       number | null
+  }
 }
 ```
 
@@ -3832,6 +3814,10 @@ When `?area=` is active, **only ADVERT packets** (and nodes derived from them) a
 ### GPS staleness
 
 Node GPS coordinates are read from the `nodes` table, which is updated on ADVERT ingest. A node that moves between areas will not be re-attributed until its next ADVERT (typically 12–24 hours for repeaters). The area node set is cached for 30 seconds server-side.
+
+An area without nodes gives an empty result; only counts that always cover the whole mesh stay (`uniqueNodes` of `/api/analytics/topology`, `multiByteCapability` of `/api/analytics/hash-sizes`, `counts` of `/api/nodes`). An area key that is not in the config is ignored: the result is not filtered.
+
+`GET /api/nodes` filters each page after the row limit, so a page can be empty while later pages hold nodes of the area. Page until `has_more` is false.
 
 ### Endpoints supporting `?area=`
 
