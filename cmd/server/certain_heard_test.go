@@ -365,12 +365,12 @@ func TestNodeSearchLastHeardIsCertain(t *testing.T) {
 // only one candidate.
 func TestRetiredNamesakeKeepsHopUncertain(t *testing.T) {
 	db := setupTestDB(t)
-	if _, err := db.conn.Exec(`CREATE TABLE IF NOT EXISTS inactive_nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT)`); err != nil {
+	if _, err := db.conn.Exec(`CREATE TABLE IF NOT EXISTS inactive_nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, last_seen TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
-		`INSERT INTO inactive_nodes (public_key, role) VALUES ('40bb` + strings.Repeat("9", 60) + `', 'repeater')`,
-		`INSERT INTO inactive_nodes (public_key, role) VALUES ('6700` + strings.Repeat("8", 60) + `', 'companion')`,
+		`INSERT INTO inactive_nodes (public_key, role, last_seen) VALUES ('40bb` + strings.Repeat("9", 60) + `', 'repeater', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-8 days'))`,
+		`INSERT INTO inactive_nodes (public_key, role, last_seen) VALUES ('6700` + strings.Repeat("8", 60) + `', 'companion', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-8 days'))`,
 	} {
 		if _, err := db.conn.Exec(q); err != nil {
 			t.Fatal(err)
@@ -396,12 +396,12 @@ func TestRetiredNamesakeKeepsHopUncertain(t *testing.T) {
 // "retired namesake". That row must not take its certain relays away.
 func TestReturnedNodeIsNotItsOwnRetiredNamesake(t *testing.T) {
 	db := setupTestDB(t)
-	if _, err := db.conn.Exec(`CREATE TABLE IF NOT EXISTS inactive_nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT)`); err != nil {
+	if _, err := db.conn.Exec(`CREATE TABLE IF NOT EXISTS inactive_nodes (public_key TEXT PRIMARY KEY, name TEXT, role TEXT, last_seen TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
 		`INSERT INTO nodes (public_key, role) VALUES ('` + chC + `', 'repeater')`,
-		`INSERT INTO inactive_nodes (public_key, role) VALUES ('` + strings.ToUpper(chC) + `', 'repeater')`,
+		`INSERT INTO inactive_nodes (public_key, role, last_seen) VALUES ('` + strings.ToUpper(chC) + `', 'repeater', strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-8 days'))`,
 	} {
 		if _, err := db.conn.Exec(q); err != nil {
 			t.Fatal(err)
@@ -441,5 +441,32 @@ func TestOfflineMailExplainsUncertain(t *testing.T) {
 	}
 	if txt := notifyChangeText(evaluateNotifications(in).Changes[evUser][0], ""); !strings.HasSuffix(strings.SplitN(txt, ", ", 2)[0], "offline") {
 		t.Fatalf("plain offline line = %q", txt)
+	}
+}
+
+// Evidence lives as long as its packet: evicting the last packet credited to
+// a node keeps evidence from a newer packet that was not credited to it (a
+// hop below pathTrust), and evidence that never had a credited packet goes
+// with its own packet.
+func TestCertainHeardFollowsItsPacketOnEviction(t *testing.T) {
+	now := time.Now().UTC()
+	s := makeTestStore(2, now.Add(-48*time.Hour), 0)
+	kept := makeTestStore(3, now.Add(-time.Hour), 0).packets[2]
+	s.packets = append(s.packets, kept)
+	relayed, _ := parseRelayTS(kept.FirstSeen)
+	s.noteCertainHeard("pk0000", s.packets[0]) // credited in byNode, evicted
+	s.noteCertainHeard("pk0000", kept)         // newer, not credited
+	s.certainRelayed = map[string]time.Time{"pk0000": relayed}
+	s.noteCertainHeard("uncredited", s.packets[1]) // never in byNode, evicted
+	s.retentionHours = 24
+	s.EvictStale()
+	if len(s.packets) != 1 {
+		t.Fatalf("%d packets left; want 1", len(s.packets))
+	}
+	if got := s.certainHeard["pk0000"]; got != kept.FirstSeen || s.certainRelayed["pk0000"].IsZero() {
+		t.Errorf("pk0000 heard %q, relayed %v; want the kept packet's %q", got, s.certainRelayed["pk0000"], kept.FirstSeen)
+	}
+	if got, ok := s.certainHeard["uncredited"]; ok {
+		t.Errorf("uncredited still heard at %q after its packet was evicted", got)
 	}
 }

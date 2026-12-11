@@ -415,6 +415,11 @@ CoreScope checks every key with Pushover before saving it.
   for several changes, to the notification settings. CoreScope sends Pushover the
   instance's host name as the title and the same lines a mail would contain: node
   names, what changed and when.
+- `title` sets that title instead, for example `"title": "Example Mesh"`. An empty string
+  (`"title": ""`) sends no title, so Pushover shows the application's name from
+  pushover.net; a title of only spaces counts as empty. Leave it out to keep the host
+  name. The title must be one line of at most 250 characters: a longer one, or one with
+  a line break, stops the server at startup with an error naming the setting.
 - Messages wait in `users.db` and are sent within seconds. A message Pushover can't take
   is retried with backoff for up to an hour, then dropped. If Pushover rejects a user's
   key, CoreScope turns Pushover off for that user; saving the key again turns it back on.
