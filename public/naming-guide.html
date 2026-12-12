@@ -37,7 +37,28 @@
       <tr><td><code>NUM</code></td><td>2</td><td>Sequence number</td><td><code>01</code>, <code>02</code></td></tr>
     </tbody>
   </table>
-  <p>Maximum total length: <strong>23 characters</strong>.</p>
+  <p>Maximum total length: <strong>23 bytes</strong>, which is also what fits when the repeater advertises its position (see <a href="#length-limits">Length limits</a>).</p>
+
+  <h2 id="length-limits">Length limits</h2>
+  <p>The limit is in <strong>bytes</strong>, not characters. An advert carries at most 32 bytes of data, and the name gets what is left after the other fields:</p>
+  <table>
+    <thead><tr><th>Advert</th><th>Room for the name</th></tr></thead>
+    <tbody>
+      <tr><td>Without position</td><td>31 bytes</td></tr>
+      <tr><td>With position (latitude and longitude)</td><td>23 bytes</td></tr>
+    </tbody>
+  </table>
+  <p>A longer name is cut at the last whole character that fits, without a warning: the repeater keeps the full name, but everyone else sees the shortened one.</p>
+  <table>
+    <thead><tr><th>Character</th><th>Bytes</th></tr></thead>
+    <tbody>
+      <tr><td>Letters without accents, digits, <code>-</code>, <code>_</code>, space</td><td>1</td></tr>
+      <tr><td>Accented letters such as <code>é</code>, <code>ü</code></td><td>2</td></tr>
+      <tr><td>🔋</td><td>4</td></tr>
+      <tr><td>☀️ ⚡️ (with the emoji variation selector)</td><td>6</td></tr>
+    </tbody>
+  </table>
+  <p>The repeater CLI refuses a name containing <code>[</code> <code>]</code> <code>\</code> <code>:</code> <code>,</code> <code>?</code> or <code>*</code>.</p>
 
   <h2>Repeater Type Codes</h2>
   <table>
@@ -89,7 +110,7 @@
       <tr><td>emoji</td><td>Optional power source (see table below)</td><td>☀️ ⚡️ 🔋</td></tr>
     </tbody>
   </table>
-  <p>Maximum total length: <strong>32 characters</strong>. The separator after the region code may be a dash <code>-</code> or a space.</p>
+  <p>Maximum total length: <strong>31 bytes</strong>, or <strong>23 bytes</strong> if the repeater advertises its position (see <a href="#length-limits">Length limits</a>). A power emoji takes 4 to 6 of those bytes. The separator after the region code may be a dash <code>-</code> or a space.</p>
 
   <h2>Operator ID Types</h2>
   <table>
