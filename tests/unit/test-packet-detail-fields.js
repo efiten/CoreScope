@@ -83,6 +83,7 @@ function loadPacketsSandbox() {
   `, ctx);
   loadInCtx(ctx, 'public/packets.js');
   ctx.fetchAllNodes = () => Promise.resolve({ nodes: [] });
+  ctx.locodeAttr = () => ''; // fork-only helper (locode.js), not loaded here
   ctx.api = (path) => Promise.resolve(path === '/observers' ? { observers: [] } : {});
   return ctx;
 }
