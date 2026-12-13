@@ -115,7 +115,7 @@ func (s *Server) queryCoverageFiltered(node, rx string, rxIn []string, days int,
 	if rxIn != nil && len(rxIn) == 0 {
 		return nil, nil
 	}
-	where := []string{"lat BETWEEN ? AND ?", "lon BETWEEN ? AND ?"}
+	where := []string{"lat BETWEEN ? AND ?", "lon BETWEEN ? AND ?", rxNotGeoGuess}
 	args := []interface{}{b.MinLat, b.MaxLat, b.MinLon, b.MaxLon}
 	if node != "" {
 		// Sargable heard_key IN-list (see certainHeardKeys) so the
@@ -298,7 +298,7 @@ func (s *Server) rxLeaderboard(ctx context.Context, days, limit int) ([]LeaderOb
 		FROM client_receptions cr
 		LEFT JOIN nodes n ON n.public_key = cr.rx_pubkey
 		LEFT JOIN client_observers co ON co.pubkey = cr.rx_pubkey
-		WHERE cr.rx_at >= ?
+		WHERE cr.rx_at >= ? AND cr.`+rxNotGeoGuess+`
 		ORDER BY cr.rx_at DESC
 		LIMIT ?`, since, leaderboardScanCap)
 	if err != nil {

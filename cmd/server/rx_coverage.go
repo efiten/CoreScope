@@ -299,6 +299,14 @@ func (s *Server) certainHeardKeys(node string) []string {
 	return out
 }
 
+// rxNotGeoGuess leaves out client_receptions rows an older fork ingestor
+// credited to the only positioned node within 50 km of a 1-byte hop (src
+// 'geo'). Their heard_key is a full pubkey, so without this every per-node
+// query and every node count would treat the guess as certain. The rows stay
+// a reception for the gap view and a companion's last activity, which name
+// no node.
+const rxNotGeoGuess = "src <> 'geo'"
+
 // queryCoverageRows returns the raw coverage rows of receptions that certainly
 // heard the node (heard_key in keys, see certainHeardKeys) since sinceISO (""
 // for all), within the bbox. Read-only (server RO connection).
@@ -311,7 +319,7 @@ func (s *Server) queryCoverageRows(keys []string, sinceISO string, b bbox) ([]co
 	rows, err := s.db.conn.Query(`
 		SELECT lat, lon, snr, rssi, heard_key, rx_at
 		FROM client_receptions
-		WHERE heard_key IN (`+sqlPlaceholders(len(keys))+`) AND rx_at >= ?
+		WHERE heard_key IN (`+sqlPlaceholders(len(keys))+`) AND rx_at >= ? AND `+rxNotGeoGuess+`
 		  AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?`, args...)
 	if err != nil {
 		return nil, err
@@ -334,7 +342,7 @@ func (s *Server) mobileRxStats(keys []string, sinceISO string) (count, clients i
 	args = append(args, sinceISO)
 	s.db.conn.QueryRow(`
 		SELECT COUNT(*), COUNT(DISTINCT rx_pubkey) FROM client_receptions
-		WHERE heard_key IN (`+sqlPlaceholders(len(keys))+`) AND rx_at >= ?`, args...).Scan(&count, &clients)
+		WHERE heard_key IN (`+sqlPlaceholders(len(keys))+`) AND rx_at >= ? AND `+rxNotGeoGuess, args...).Scan(&count, &clients)
 	return count, clients
 }
 
@@ -440,7 +448,7 @@ func (s *Server) mobileReceptionsSummary(pubkey, fromISO string, nodeLat, nodeLo
 	args = append(args, fromISO)
 	rows, err := s.db.conn.Query(`
 		SELECT snr, lat, lon, rx_pubkey FROM client_receptions
-		WHERE heard_key IN (`+sqlPlaceholders(len(cands))+`) AND rx_at >= ?`, args...)
+		WHERE heard_key IN (`+sqlPlaceholders(len(cands))+`) AND rx_at >= ? AND `+rxNotGeoGuess, args...)
 	if err != nil {
 		return nil
 	}
