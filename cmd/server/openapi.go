@@ -202,9 +202,9 @@ func routeDescriptions() map[string]routeMeta {
 			Description: "Battery voltage history from observer_metrics for the exact stored pubkey. The node lookup does not normalize case or validate hex; unknown keys return 404. Observer IDs are matched in lowercase or uppercase. Samples with non-null battery_mv in the lookback window are sorted oldest first. With no samples, samples is [], latest_mv and latest_ts are null, and status is unknown. Errors use application/json objects with an error string: 404 (node not found), or 500 for node/history database query failures.",
 			QueryParams: []paramMeta{{Name: "days", Type: "integer", Description: "Lookback in whole days, 1 through 365. Defaults to 7 when omitted, invalid, non-positive or above 365; values are not clamped."}},
 		},
-		"GET /api/nodes/search": {Summary: "Search nodes", Description: "Search nodes by name or public key prefix.", Tag: "nodes", QueryParams: []paramMeta{{Name: "q", Description: "Search query", Type: "string", Required: true}}},
+		"GET /api/nodes/search": {Summary: "Search nodes", Description: "Search nodes by name or public key prefix.", Tag: "nodes", QueryParams: []paramMeta{{Name: "q", Description: "Search query", Type: "string", Required: true}, {Name: "exact", Description: "1: only nodes whose name equals q (ASCII case-insensitive)", Type: "string"}}},
 		"GET /api/nodes/neighbor-rank": {Summary: "Neighbour-count leaderboard", Tag: "nodes", Response: schemaRef("NeighborRankResponse"),
-			Description: "Nodes ranked by all-time distinct neighbor_edges count, the same rank the Reach page's Rank card shows. Population: nodes with a nodes row and at least one edge that are visible (not blacklisted, name not hidden, inside geo_filter); only edges whose both ends are 64-hex pubkeys count. Ties share a rank (1, 1, 3). q and role narrow the list but never renumber it. This is a historical neighbour count, not radio quality. 503 when the degree snapshot is unavailable; 400 for a bad parameter.",
+			Description: "Nodes ranked by distinct neighbor_edges count (the ingestor deletes an edge that was not seen for neighborEdgesMaxAgeDays, default 5), the same rank the Reach page's Rank card shows. Population: nodes with a nodes row and at least one edge that are visible (not blacklisted, name not hidden, inside geo_filter); only edges whose both ends are 64-hex pubkeys count. Ties share a rank (1, 1, 3). q and role narrow the list but never renumber it. This is a neighbour count, not radio quality. 503 when the degree snapshot is unavailable; 400 for a bad parameter.",
 			QueryParams: []paramMeta{
 				{Name: "q", Type: "string", Description: "Case-insensitive name substring or pubkey prefix, max 64 characters."},
 				{Name: "role", Type: "string", Description: "One of repeater, room, companion, sensor."},
@@ -224,7 +224,7 @@ func routeDescriptions() map[string]routeMeta {
 			QueryParams: []paramMeta{
 				{Name: "days", Description: "Lookback window in days (default 7, clamped 1-365)", Type: "integer"},
 			}},
-		"GET /api/nodes/{pubkey}/reach": {Summary: "Get observed node reach", Description: "Directional links and direct observers for a 64-character hex public key. The observation scan is capped at 200,000 matching receptions and excludes TX reports. Hops count when they certainly name one relay (pathTrust applies). Neighbor degree and rank use all-time edges. Returns 400 for a malformed key, 404 for an unknown or hidden node, 429 with Retry-After when a cold report must be retried, or 500 when report computation fails.", Tag: "nodes",
+		"GET /api/nodes/{pubkey}/reach": {Summary: "Get observed node reach", Description: "Directional links and direct observers for a 64-character hex public key. The observation scan is capped at 200,000 matching receptions and excludes TX reports. Hops count when they certainly name one relay (pathTrust applies). Neighbor degree and rank use every edge in the neighbour graph, whatever the window. Returns 400 for a malformed key, 404 for an unknown or hidden node, 429 with Retry-After when a cold report must be retried, or 500 when report computation fails.", Tag: "nodes",
 			QueryParams: []paramMeta{{Name: "days", Type: "integer", Description: "Lookback in days. Missing or non-integer values use 7. Parsed integers are clamped to 1–30."}}, Response: schemaRef("NodeReachResponse")},
 		"GET /api/nodes/{pubkey}/neighbors": {Summary: "Get node neighbors", Description: "Returns the queried node's first-hop neighbors with affinity scores and observation metadata (count, SNR, distance, observers). Ambiguous edges carry candidate pubkeys: no candidate is picked. An edge over 100 km counts only with a 3-byte path hash or a direct reception.", Tag: "nodes", Response: schemaRef("NodeNeighborsResponse")},
 
@@ -312,7 +312,7 @@ func routeDescriptions() map[string]routeMeta {
 		"GET /api/radios":                    {Summary: "Radio settings heard on", Description: "Every radio setting (canonical \"MHz,kHz,SF,CR\") some observer has listened on, with those observers and the span of time, for the radio filter of /api/packets (#1869).", Tag: "observers"},
 		"GET /api/observers/{id}/metrics":    {Summary: "Get observer metrics", Description: "Packet rates, uptime, and performance metrics.", Tag: "observers"},
 		"GET /api/observers/{id}/analytics":  {Summary: "Get observer analytics", Tag: "observers"},
-		"GET /api/observers/metrics/summary": {Summary: "Observer metrics summary", Description: "Aggregate metrics across all observers within window (noise floor, battery, sparkline). Each row also carries tx_airtime_pct_1h / rx_airtime_pct_1h: the airtime share over the last hour regardless of window, null with under 30 minutes of samples since the last reboot or no sample in the last 15 minutes. duty_cycle_warn_pct is the configured warning threshold (dutyCycleWarnPct, default 10).", Tag: "observers", QueryParams: []paramMeta{{Name: "window", Description: "Lookback such as 1h, 24h, 7d (default 24h)", Type: "string"}, {Name: "region", Description: "IATA code to filter observers", Type: "string"}}},
+		"GET /api/observers/metrics/summary": {Summary: "Observer metrics summary", Description: "Aggregate metrics across all observers within window (noise floor, battery, sparkline). Each row also carries tx_airtime_pct_1h / rx_airtime_pct_1h: the airtime share over the last hour regardless of window, null with under 30 minutes of samples since the last reboot or no sample in the last 15 minutes. duty_cycle_warn_pct is the configured warning threshold (dutyCycleWarnPct, default 10).", Tag: "observers", QueryParams: []paramMeta{{Name: "window", Description: "Lookback such as 1h, 24h, 7d (default 24h)", Type: "string"}, {Name: "region", Description: "Observer IATA codes, comma-separated. All means no filter", Type: "string"}}},
 
 		// Misc
 		"GET /api/resolve-hops":      {Summary: "Resolve hop path", Description: "Names the node of each hop hash prefix when that is certain: one relay has the prefix, no recently retired relay shares it, and it has at least pathTrust.minHashBytesForMapping bytes. Other hops have name null and list the relays that share the prefix in candidates.", Tag: "nodes", QueryParams: []paramMeta{{Name: "hops", Description: "Comma-separated hop hash prefixes", Type: "string", Required: true}}},
@@ -407,7 +407,7 @@ func componentSchemas() map[string]interface{} {
 						"pubkey":    {Type: "string", Description: "Lowercase hex."},
 						"name":      {Type: "string", Description: "Empty when the node has no nodes row."},
 						"role":      {Type: "string", Description: "Empty when unknown."},
-						"neighbors": {Type: "integer", Description: "All-time distinct neighbours."},
+						"neighbors": {Type: "integer", Description: "Distinct neighbours in the neighbour graph."},
 					},
 				}},
 				"total":       {Type: "integer", Description: "Entries matching q and role, before paging."},
@@ -656,8 +656,8 @@ func componentSchemas() map[string]interface{} {
 				}},
 				"reliable_tokens": {Type: "array", Items: &openAPISchema{Type: "string", Pattern: "^([0-9A-F]{2}){1,3}$"}, Description: "Sorted 1-, 2- or 3-byte uppercase hex prefixes that resolve uniquely to this node among relay-capable nodes."},
 				"importance": {Type: "object", Required: []string{"neighbor_degree", "degree_rank", "nodes_with_edges", "relay_observations", "bidirectional_links", "direct_observers"}, Properties: map[string]openAPISchema{
-					"neighbor_degree":     {Type: "integer", Description: "All-time neighbor degree."},
-					"degree_rank":         {Type: "integer", Description: "All-time degree rank. Ties share a rank and zero means unranked."},
+					"neighbor_degree":     {Type: "integer", Description: "Distinct neighbours in the neighbour graph, whatever the window."},
+					"degree_rank":         {Type: "integer", Description: "Rank by neighbor_degree. Ties share a rank and zero means unranked."},
 					"nodes_with_edges":    {Type: "integer", Description: "Size of the ranked population."},
 					"relay_observations":  {Type: "integer", Description: "Eligible observations in the window with this node in the path."},
 					"bidirectional_links": {Type: "integer"}, "direct_observers": {Type: "integer"},

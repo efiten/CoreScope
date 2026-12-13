@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"math"
@@ -181,7 +182,10 @@ type PerfStats struct {
 	TotalMs     float64
 	Endpoints   map[string]*EndpointPerf
 	SlowQueries []SlowQuery
-	StartedAt   time.Time
+	// SlowTotal counts every request over 100ms since the last reset;
+	// SlowQueries keeps only the newest 50 of them.
+	SlowTotal int64
+	StartedAt time.Time
 }
 
 type EndpointPerf struct {
@@ -455,7 +459,8 @@ func (s *Server) perfMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		start := time.Now()
-		next.ServeHTTP(w, r)
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
 		ms := float64(time.Since(start).Microseconds()) / 1000.0
 
 		// Normalize key outside lock (no shared state needed)
@@ -491,8 +496,9 @@ func (s *Server) perfMiddleware(next http.Handler) http.Handler {
 				Path:   r.URL.Path,
 				Ms:     round(ms, 1),
 				Time:   time.Now().UTC().Format(time.RFC3339),
-				Status: 200,
+				Status: rec.status,
 			}
+			s.perfStats.SlowTotal++
 			s.perfStats.SlowQueries = append(s.perfStats.SlowQueries, slow)
 			if len(s.perfStats.SlowQueries) > 50 {
 				s.perfStats.SlowQueries = s.perfStats.SlowQueries[1:]
@@ -501,6 +507,44 @@ func (s *Server) perfMiddleware(next http.Handler) http.Handler {
 		s.perfStats.mu.Unlock()
 	})
 }
+
+// statusRecorder keeps the status code a handler writes, for perfMiddleware.
+// A handler that never calls WriteHeader answers 200.
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	// 1xx responses are informational; the final status follows.
+	if !r.wroteHeader && code >= 200 {
+		r.status, r.wroteHeader = code, true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	r.wroteHeader = true
+	return r.ResponseWriter.Write(b)
+}
+
+// Flush keeps streaming responses working through the recorder.
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// ReadFrom keeps io.Copy on the underlying writer's ReadFrom (sendfile for
+// the backup downloads).
+func (r *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
+	r.wroteHeader = true
+	return io.Copy(r.ResponseWriter, src)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (s *Server) requireAPIKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -562,6 +606,10 @@ func (s *Server) handleConfigClient(w http.ResponseWriter, r *http.Request) {
 		disabledTabs = s.cfg.Customizer.DisabledTabs
 	}
 	pathTrust := s.cfg.GetPathTrust()
+	retentionHours := 0.0
+	if s.cfg.PacketStore != nil {
+		retentionHours = s.cfg.PacketStore.RetentionHours
+	}
 	writeJSON(w, ClientConfigResponse{
 		Roles:                          s.cfg.Roles,
 		HealthThresholds:               s.cfg.GetHealthThresholds().ToClientMs(),
@@ -587,6 +635,7 @@ func (s *Server) handleConfigClient(w http.ResponseWriter, r *http.Request) {
 		ClientRxRequireLinkedCompanion: s.auth != nil && s.cfg.ClientRxRequireLinkedCompanionSet(),
 		ClientRxAppURL:                 s.cfg.ClientRxAppURL(),
 		PathTrust:                      &pathTrust,
+		PacketRetentionHours:           retentionHours,
 		UserManagement:                 s.clientUserManagement(),
 		LOS:                            s.cfg.LOS.clientConfig(),
 		Planner:                        s.cfg.Planner.clientConfig(s.cfg.LOS),
@@ -880,7 +929,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	perfRequests := s.perfStats.Requests
 	perfTotalMs := s.perfStats.TotalMs
-	perfSlowCount := len(s.perfStats.SlowQueries)
+	perfSlowCount := int(s.perfStats.SlowTotal)
 	s.perfStats.mu.Unlock()
 
 	writeJSON(w, HealthResponse{
@@ -1036,6 +1085,7 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 	uptimeSec := int(time.Since(s.perfStats.StartedAt).Seconds())
 	totalRequests := s.perfStats.Requests
 	totalMs := s.perfStats.TotalMs
+	slowTotal := s.perfStats.SlowTotal
 	slowQueries := make([]SlowQuery, 0)
 	sliceEnd := s.perfStats.SlowQueries
 	if len(sliceEnd) > 20 {
@@ -1117,6 +1167,7 @@ func (s *Server) handlePerf(w http.ResponseWriter, r *http.Request) {
 		AvgMs:               safeAvg(totalMs, float64(totalRequests)),
 		Endpoints:           summary,
 		SlowQueries:         slowQueries,
+		SlowQueriesTotal:    slowTotal,
 		Cache:               perfCS,
 		PacketStore:         pktStoreStats,
 		Sqlite:              sqliteStats,
@@ -1145,6 +1196,7 @@ func (s *Server) handlePerfReset(w http.ResponseWriter, r *http.Request) {
 	s.perfStats.TotalMs = 0
 	s.perfStats.Endpoints = make(map[string]*EndpointPerf)
 	s.perfStats.SlowQueries = make([]SlowQuery, 0)
+	s.perfStats.SlowTotal = 0
 	s.perfStats.StartedAt = time.Now()
 	s.perfStats.mu.Unlock()
 	writeJSON(w, OkResp{Ok: true})
@@ -1211,7 +1263,7 @@ func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 		Region:             r.URL.Query().Get("region"),
 		Node:               r.URL.Query().Get("node"),
 		Channel:            r.URL.Query().Get("channel"),
-		Area:               r.URL.Query().Get("area"),
+		Area:               s.areaParam(r),
 		Radio:              canonicalRadio(r.URL.Query().Get("radio")),
 		Order:              "DESC",
 		ExpandObservations: r.URL.Query().Get("expand") == "observations",
@@ -1791,7 +1843,7 @@ func (s *Server) handleNodeSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, NodeSearchResponse{Nodes: []map[string]interface{}{}})
 		return
 	}
-	nodes, err := s.db.SearchNodes(strings.TrimSpace(q), 10)
+	nodes, err := s.db.SearchNodes(strings.TrimSpace(q), 10, r.URL.Query().Get("exact") == "1")
 	if err != nil {
 		writeInternalError(w, r, err)
 		return
@@ -1979,7 +2031,7 @@ func (s *Server) handleBulkHealth(w http.ResponseWriter, r *http.Request) {
 
 	if s.store != nil {
 		region := r.URL.Query().Get("region")
-		area := r.URL.Query().Get("area")
+		area := s.areaParam(r)
 		results := s.store.GetBulkHealth(lim, region, area)
 		// Filter blacklisted nodes + hidden-prefix nodes (#1181).
 		needsBlacklist := len(s.cfg.NodeBlacklist) > 0
@@ -2318,9 +2370,8 @@ func (s *Server) handleNodeAnalytics(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.cfg.ClientRxCoverageEnabled() {
 			// SQL, after GetNodeAnalytics has released s.mu (#2146).
-			_, pm := s.store.getCachedNodesAndPM()
 			lat, lon := nodePosition(result.Node)
-			result.MobileReceptions = s.mobileReceptionsSummary(pubkey, result.TimeRange.From, lat, lon, pm)
+			result.MobileReceptions = s.mobileReceptionsSummary(pubkey, result.TimeRange.From, lat, lon)
 		}
 		writeJSON(w, result)
 		return
@@ -2374,12 +2425,33 @@ func (s *Server) handleObserverClockSkew(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, s.store.GetObserverCalibrations())
 }
 
+// areaParam returns the area query parameter when it names a configured area,
+// else "". An unknown key filters nothing (resolveAreaNodes returns nil), so
+// it gets the unfiltered answer, served from the recomputed snapshots, instead
+// of a full computation and a cache entry of its own per key.
+// The areas are those resolveAreaNodes filters by: the store's config, or the
+// server's without a store.
+func (s *Server) areaParam(r *http.Request) string {
+	area := r.URL.Query().Get("area")
+	cfg := s.cfg
+	if s.store != nil {
+		cfg = s.store.config
+	}
+	if area == "" || cfg == nil {
+		return ""
+	}
+	if _, ok := cfg.Areas[area]; !ok {
+		return ""
+	}
+	return area
+}
+
 func (s *Server) handleFleetClockSkew(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {
 		writeJSON(w, []*NodeClockSkew{})
 		return
 	}
-	area := r.URL.Query().Get("area")
+	area := s.areaParam(r)
 	writeJSON(w, s.store.GetFleetClockSkew(area))
 }
 
@@ -2387,7 +2459,7 @@ func (s *Server) handleFleetClockSkew(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAnalyticsRF(w http.ResponseWriter, r *http.Request) {
 	region := r.URL.Query().Get("region")
-	area := r.URL.Query().Get("area")
+	area := s.areaParam(r)
 	window := ParseTimeWindow(r)
 	if s.store != nil {
 		// Issue #1659: gate the default-shape request behind first-pass
@@ -2437,7 +2509,7 @@ func (s *Server) handleAnalyticsRelayAirtimeShare(w http.ResponseWriter, r *http
 
 func (s *Server) handleAnalyticsTopology(w http.ResponseWriter, r *http.Request) {
 	region := r.URL.Query().Get("region")
-	area := r.URL.Query().Get("area")
+	area := s.areaParam(r)
 	window := ParseTimeWindow(r)
 	if s.store != nil {
 		// #1659 warmup gate (see handleAnalyticsRF for rationale).
@@ -2471,7 +2543,7 @@ func (s *Server) handleAnalyticsTopology(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAnalyticsChannels(w http.ResponseWriter, r *http.Request) {
 	if s.store != nil {
 		region := r.URL.Query().Get("region")
-		area := r.URL.Query().Get("area")
+		area := s.areaParam(r)
 		window := ParseTimeWindow(r)
 		// #1659 warmup gate (see handleAnalyticsRF for rationale).
 		if region == "" && area == "" && window.IsZero() {
@@ -2502,7 +2574,7 @@ func (s *Server) handleAnalyticsChannels(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAnalyticsDistance(w http.ResponseWriter, r *http.Request) {
 	region := r.URL.Query().Get("region")
-	area := r.URL.Query().Get("area")
+	area := s.areaParam(r)
 	if s.store != nil {
 		// A completed hot window remains usable if its later background fill
 		// fails, part of one is not.
@@ -2532,7 +2604,7 @@ func (s *Server) handleAnalyticsDistance(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAnalyticsHashSizes(w http.ResponseWriter, r *http.Request) {
 	if s.store != nil {
 		region := r.URL.Query().Get("region")
-		area := r.URL.Query().Get("area")
+		area := s.areaParam(r)
 		writeJSON(w, s.store.GetAnalyticsHashSizes(region, area))
 		return
 	}
@@ -2549,7 +2621,7 @@ func (s *Server) handleAnalyticsHashSizes(w http.ResponseWriter, r *http.Request
 func (s *Server) handleAnalyticsHashCollisions(w http.ResponseWriter, r *http.Request) {
 	if s.store != nil {
 		region := r.URL.Query().Get("region")
-		area := r.URL.Query().Get("area")
+		area := s.areaParam(r)
 		writeJSON(w, s.store.GetAnalyticsHashCollisions(region, area))
 		return
 	}
@@ -3008,6 +3080,10 @@ func (s *Server) handleObserverAnalytics(w http.ResponseWriter, r *http.Request)
 	since := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
 	var obsSnapshot []*StoreObs
 	var txByID map[int]*StoreTx
+	var pm *prefixMap
+	if s.store.db != nil { // the node list comes from the database
+		_, pm = s.store.getCachedNodesAndPM()
+	}
 	func() {
 		s.store.mu.RLock()
 		defer s.store.mu.RUnlock()
@@ -3042,13 +3118,17 @@ func (s *Server) handleObserverAnalytics(w http.ResponseWriter, r *http.Request)
 	}
 	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Timestamp > filtered[j].Timestamp })
 
-	writeJSON(w, ObserverAnalyticsResponse{
+	resp := ObserverAnalyticsResponse{
 		Timeline:        buildTimeline(filtered, days),
 		PacketTypes:     buildPacketTypes(filtered, txByID),
-		NodesTimeline:   buildNodesTimeline(filtered, days, txByID),
+		NodesTimeline:   buildNodesTimeline(filtered, days, txByID, pm),
 		SnrDistribution: buildSnrDistribution(filtered),
 		RecentPackets:   buildRecentPackets(s.store, filtered, 20, txByID),
-	})
+	}
+	now := time.Now()
+	resp.Timeline = fillTimelineGaps(resp.Timeline, days, now)
+	resp.NodesTimeline = fillTimelineGaps(resp.NodesTimeline, days, now)
+	writeJSON(w, resp)
 }
 
 func (s *Server) handleTraces(w http.ResponseWriter, r *http.Request) {
@@ -3588,7 +3668,7 @@ func (s *Server) handleMetricsSummary(w http.ResponseWriter, r *http.Request) {
 	if window == "" {
 		window = "24h"
 	}
-	region := r.URL.Query().Get("region")
+	regions := normalizeRegionCodes(r.URL.Query().Get("region"))
 
 	// Parse window duration
 	dur, err := parseWindowDuration(window)
@@ -3608,12 +3688,15 @@ func (s *Server) handleMetricsSummary(w http.ResponseWriter, r *http.Request) {
 		summary = []MetricsSummaryRow{}
 	}
 
-	// Filter by region if specified
-	if region != "" {
+	// Filter by region if specified: one code or a comma list, as elsewhere.
+	if regions != nil {
 		filtered := make([]MetricsSummaryRow, 0)
 		for _, row := range summary {
-			if strings.EqualFold(row.IATA, region) {
-				filtered = append(filtered, row)
+			for _, code := range regions {
+				if strings.EqualFold(row.IATA, code) {
+					filtered = append(filtered, row)
+					break
+				}
 			}
 		}
 		summary = filtered

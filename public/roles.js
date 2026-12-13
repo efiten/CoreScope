@@ -293,6 +293,25 @@
     window.syncBadgeColors();
   }
 
+  // A name in packet text (a channel sender) is not verified by the firmware,
+  // so it names a node only when exactly one node has that name:
+  // case-sensitive first, then ignoring case. Never a partial name, never the
+  // first search hit. nodes: the result of /nodes/search?exact=1&q=<name>
+  // (nodeByNamePath). Returns { node, same }: same is how many nodes share it.
+  window.pickNodeByName = function (nodes, name) {
+    var list = nodes || [];
+    var want = String(name == null ? '' : name).trim();
+    var exact = list.filter(function (n) { return n && n.name === want; });
+    if (!exact.length) {
+      var lower = want.toLowerCase();
+      exact = list.filter(function (n) { return n && n.name && n.name.toLowerCase() === lower; });
+    }
+    return { node: exact.length === 1 ? exact[0] : null, same: exact.length };
+  };
+  window.nodeByNamePath = function (name) {
+    return '/nodes/search?exact=1&q=' + encodeURIComponent(String(name == null ? '' : name).trim());
+  };
+
   window.ROLE_LABELS = {
     repeater: 'Repeaters', companion: 'Companions', room: 'Room Servers',
     sensor: 'Sensors', observer: 'Observers'
@@ -645,6 +664,34 @@
     flasher: 'https://flasher.meshcore.io/'
   };
 
+  /**
+   * Fits a list of time windows to the packets the server keeps
+   * (PACKET_RETENTION_HOURS, an upper bound: the server may hold less). Windows
+   * beyond it all show the same, so one entry stands for them: "" when the list
+   * has one, else the first window that covers everything. With a "" entry, a
+   * longer window that is selected (a shared link) stays.
+   * @param {HTMLSelectElement} select - ordered from short to long
+   * @param {(value: string) => number} hoursOf - hours of an option value
+   */
+  window.limitWindowsToRetention = function (select, hoursOf) {
+    return window.MeshConfigReady.then(function () {
+      var kept = window.PACKET_RETENTION_HOURS;
+      if (!kept) return;
+      var options = Array.from(select.options);
+      var none = options.find(function (o) { return o.value === ''; });
+      var all = none || options.find(function (o) { return hoursOf(o.value) >= kept; });
+      if (all) all.textContent = 'All data (up to ' + (kept < 48 ? Math.ceil(kept) + ' hours' : Math.ceil(kept / 24) + ' days') + ')';
+      options.forEach(function (o) {
+        if (o === all || o.value === '' || hoursOf(o.value) <= kept) return;
+        if (!o.selected) return o.remove();
+        if (none) return;
+        o.remove();
+        select.value = all.value;
+        select.dispatchEvent(new Event('change'));
+      });
+    });
+  };
+
   // ─── Fetch server overrides ───
   window.MeshConfigReady = CSApi.fetch('/api/config/client').then(function (r) { return r.json(); }).then(function (cfg) {
     window.MC_CLIENT_RX_COVERAGE = cfg.clientRxCoverage === true;
@@ -756,6 +803,7 @@
     window.PATH_TRUST = cfg.pathTrust && cfg.pathTrust.minHashBytesForMapping
       ? cfg.pathTrust.minHashBytesForMapping
       : 2;
+    window.PACKET_RETENTION_HOURS = Number(cfg.packetRetentionHours) || 0;
     // Sync ROLE_STYLE colors with ROLE_COLORS
     // #1407 — both are now live getters; no manual sync needed. Kept as no-op for clarity.
   }).catch(function () { /* use defaults */ });
@@ -1002,6 +1050,21 @@
   window.SKEW_SEVERITY_LABELS = SKEW_SEVERITY_LABELS;
   window.SKEW_SEVERITY_ORDER = SKEW_SEVERITY_ORDER;
 
+  // Rank for a worst-first sort; no_clock is rank 0, so not `|| 9`.
+  window.skewSeverityRank = function (severity) {
+    return Object.prototype.hasOwnProperty.call(SKEW_SEVERITY_ORDER, severity) ? SKEW_SEVERITY_ORDER[severity] : 9;
+  };
+
+  /** Nodes per severity, every severity present (0 when none). */
+  window.countSkewSeverities = function (nodes) {
+    var counts = {};
+    Object.keys(SKEW_SEVERITY_ORDER).forEach(function (k) { counts[k] = 0; });
+    (nodes || []).forEach(function (n) {
+      if (Object.prototype.hasOwnProperty.call(counts, n.severity)) counts[n.severity]++;
+    });
+    return counts;
+  };
+
   /** Format skew seconds into human-readable string like "+2m 34s" or "-15h 22m" */
   window.formatSkew = function(sec) {
     if (sec == null) return '—';
@@ -1074,6 +1137,31 @@
       bytes: bytes,
       prefix: pk ? pk.slice(0, bytes * 2).toUpperCase() : '??',
     };
+  };
+
+  // A reception of a recent advert that measured the node itself: a parsed
+  // empty path (a hop means the observer heard a relay; a missing path is
+  // unknown), not the node's own logged transmission, not the node observing
+  // itself (same exclusions as the server's direct-heard rule). The row's own
+  // observation first, then its observations. Returns { observer, snr, rssi }
+  // or null.
+  window.advertDirectSignal = function (advert, nodePk) {
+    if (!advert) return null;
+    var pk = String(nodePk || '').toLowerCase();
+    var direct = function (o) {
+      if (!o || o.direction === 'tx' || (o.snr == null && o.rssi == null)) return false;
+      if (pk && String(o.observer_id || '').toLowerCase() === pk) return false;
+      var hops;
+      try { hops = JSON.parse(o.path_json); } catch (e) { return false; }
+      return Array.isArray(hops) && hops.length === 0;
+    };
+    var obs = [advert].concat(Array.isArray(advert.observations) ? advert.observations : []);
+    for (var i = 0; i < obs.length; i++) {
+      if (direct(obs[i])) {
+        return { observer: obs[i].observer_name || obs[i].observer_id || '', snr: obs[i].snr, rssi: obs[i].rssi };
+      }
+    }
+    return null;
   };
 
   // The API accumulates route evidence across observations of the same advert.

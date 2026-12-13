@@ -151,9 +151,10 @@
       var rel = node.last_seen ? relativeTime(node.last_seen) : '–';
       var snr = buildSnrSparkline(ana.snrTrend || []);
       var rx = node.relay_count_24h, total_tx = paths.totalTransmissions;
-      var ratioHtml = (rx != null && total_tx != null && total_tx > 0)
-        ? '<b>' + rx + '</b> relays / <b>' + total_tx + '</b> tx (24h)'
-        : (rx != null ? '<b>' + rx + '</b> relays (24h)' : '<span class="mc-rt-detail-na">no relay data</span>');
+      // Two windows: the relay count is of the last 24 hours, the paths are all
+      // the server has loaded.
+      var ratioHtml = (rx != null ? '<b>' + rx + '</b> relays (24h)' : '<span class="mc-rt-detail-na">no relay data</span>') +
+        (total_tx > 0 ? ' · <b>' + total_tx + '</b> packets through this node (all loaded)' : '');
       var routeCount = paths.totalPaths || (paths.paths ? paths.paths.length : 0);
       // Link to the node's detail page — that page shows all paths through
       // this node in its "Paths Through This Node" section. Earlier label
@@ -416,8 +417,8 @@
           // #1784 — trust threshold: append a speculative annotation when any
           // hop is below the configured minimum hash bytes for mapping.
           if (g.belowTrust) {
-            var _tt = (typeof window !== 'undefined' && window.MC_getPathTrustThreshold) ? window.MC_getPathTrustThreshold() : 1;
-            hopsHtml += ' <span class="text-muted" style="font-size:0.85em" title="One or more hops in this path have a shorter prefix than the configured ' + _tt + '-byte trust threshold. These observations count as speculative — raise pathTrust.minHashBytesForMapping in config.json for stricter evidence.">(speculative, <' + _tt + '-byte hops)</span>';
+            var _tt = (typeof window !== 'undefined' && window.MC_getPathTrustThreshold) ? window.MC_getPathTrustThreshold() : 2;
+            hopsHtml += ' <span class="text-muted" style="font-size:0.85em" title="One or more hops in this path have a shorter prefix than the configured ' + _tt + '-byte trust threshold. These observations count as speculative: a short prefix can belong to a relay that never advertised. Setting pathTrust.minHashBytesForMapping to 1 in config.json counts them.">(speculative, <' + _tt + '-byte hops)</span>';
           }
         }
         return '<li class="mc-rt-path-row" data-path-key="' + escapeHtml(g.key) + '" data-raw-hops="' + escapeHtml(JSON.stringify(g.rawHops)) + '" data-obs-count="' + g.count + '" tabindex="0" role="button" aria-label="Isolate path with ' + hopsCount + ' hops, seen by ' + g.count + ' of ' + totalObservers + ' observers">' +
