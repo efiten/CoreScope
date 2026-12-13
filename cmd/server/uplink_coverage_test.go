@@ -88,7 +88,8 @@ func seedUplinkDB(t *testing.T) *DB {
 		(1,'obsA','["1403","23C6"]',1),(1,'obsB','["1403","23C6","907C"]',1),(1,'obsA','["1403"]',1),
 		(2,'obsC','["5A5A"]',1)`)
 	// 1403 resolves to one node; c0cd matches two, so it stays unnamed.
-	mustExecDB(t, db, `INSERT INTO nodes (public_key, name) VALUES ('1403aa', 'BE-ZHV-ON4AZP'), ('c0cd01', 'one'), ('c0cd02', 'two')`)
+	// Relay roles: a short hop names only a node that can relay (heardKeyHits).
+	mustExecDB(t, db, `INSERT INTO nodes (public_key, name, role) VALUES ('1403aa', 'BE-ZHV-ON4AZP', 'repeater'), ('c0cd01', 'one', 'repeater'), ('c0cd02', 'two', 'repeater')`)
 	return db
 }
 
@@ -108,7 +109,9 @@ func getUplink(t *testing.T, srv *Server, q string) (int, UplinkFeatureCollectio
 }
 
 func TestUplinkCoverageEndpoint(t *testing.T) {
-	srv := &Server{db: seedUplinkDB(t), cfg: &Config{ClientUplink: &ClientUplinkConfig{Enabled: true}}}
+	db := seedUplinkDB(t)
+	// The store's prefix map is what names a short first hop.
+	srv := &Server{db: db, store: NewPacketStore(db, nil), cfg: &Config{ClientUplink: &ClientUplinkConfig{Enabled: true}}}
 	code, fc := getUplink(t, srv, "bbox=50,5,52,6&z=12&days=7")
 	if code != 200 {
 		t.Fatalf("status %d", code)
