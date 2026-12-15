@@ -359,15 +359,53 @@
       : '';
   }
 
+  function renderForeignAdvert(n, table) {
+    return n.foreign === true
+      ? renderNodeMetric('Past foreign advert', 'Reported outside the configured area at least once.', table)
+      : '';
+  }
+
   function nodeMetricNumber(raw) {
     if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null;
     const value = Number(raw);
     return Number.isFinite(value) && value >= 0 ? value : null;
   }
 
-  function formatNodeCount(raw) {
+  function parseNodeCount(raw) {
     const value = nodeMetricNumber(raw);
-    return Number.isSafeInteger(value) ? (value || 0).toLocaleString() : '—';
+    return Number.isSafeInteger(value) ? value : null;
+  }
+
+  function formatNodeCount(raw) {
+    const value = parseNodeCount(raw);
+    return value === null ? '—' : (value || 0).toLocaleString();
+  }
+
+  function nodePacketTotal(stats, advertCount) {
+    // Only missing counts fall back. Zero is valid and malformed counts stay unknown.
+    return parseNodeCount(stats.totalTransmissions ?? stats.totalPackets ?? advertCount ?? 0);
+  }
+
+  function renderNodePathList(el, { paths, totalPaths, totalTransmissions }, renderPaths, buttonId) {
+    const limit = 10;
+    const heading = el.parentElement.querySelector('h4');
+    const totals = `${formatNodeCount(totalPaths)} unique path${Number(totalPaths) === 1 ? '' : 's'}, ` +
+      `${formatNodeCount(totalTransmissions)} transmission${Number(totalTransmissions) === 1 ? '' : 's'}`;
+    const title = `Paths Through This Node (${totals})`;
+    // The API returns the most recently active groups, but counts every group.
+    const partial = Number(totalPaths) > paths.length;
+    const available = formatNodeCount(paths.length);
+    const recent = `the ${available} most recent`;
+    function showAvailable() {
+      heading.textContent = partial ? `${title} · Showing ${recent}` : title;
+      el.innerHTML = renderPaths(paths);
+    }
+    if (paths.length <= limit) return showAvailable();
+    heading.textContent = partial ? `${title} · Showing ${formatNodeCount(limit)} of ${recent}` : title;
+    const label = partial ? `Show ${recent} paths` : `Show all ${available} paths`;
+    el.innerHTML = renderPaths(paths.slice(0, limit)) +
+      `<button id="${buttonId}" class="btn-primary" style="margin-top:8px;font-size:11px;padding:4px 12px">${label}</button>`;
+    el.querySelector('#' + buttonId).addEventListener('click', showAvailable);
   }
 
   function renderLastRelayed(n, table) {
@@ -977,8 +1015,11 @@
 
   async function loadFullNode(pubkey) {
     const body = document.getElementById('nodeFullBody');
+    if (!body) return;
+    const currentView = () => directNode === pubkey && document.getElementById('nodeFullBody') === body;
     try {
       const nodeData = await fetchNodeDetail(pubkey);
+      if (!currentView()) return;
       const healthData = nodeData.healthData;
       const n = nodeData.node;
       const adverts = (nodeData.recentAdverts || []).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
@@ -990,6 +1031,8 @@
       // Health stats
       const h = healthData || {};
       const stats = h.stats || {};
+      const totalPackets = nodePacketTotal(stats, n.advert_count);
+      const totalObservations = parseNodeCount(stats.totalObservations);
       const observers = h.observers || [];
       const relayObserverCount = Number(h.relayObserverCount) || 0;
       const recent = h.recentPackets || [];
@@ -1000,11 +1043,12 @@
       const statusExplanation = si.explanation;
 
       const dupMap = buildDupNameMap(_allNodes);
-      const dupBadge = dupNameBadge(n.name, n.public_key, dupMap);
       const dupKeys = n.name && dupMap[n.name.toLowerCase()] ? dupMap[n.name.toLowerCase()].filter(function(k) { return k !== n.public_key; }) : [];
+      const dupBadge = dupNameBadge(n.name, n.public_key, dupMap, dupKeys.length);
       const dupSection = dupKeys.length ? '<div class="dup-also-known" style="font-size:11px;color:var(--text-muted);margin-top:4px">Also known as: ' + dupKeys.map(function(k) { return '<a href="#/nodes/' + encodeURIComponent(k) + '" class="mono" style="font-size:11px">' + escapeHtml(k.slice(0, 12)) + '…</a>'; }).join(', ') + '</div>' : '';
 
       removeDetailMap(body);
+      window.CSRepeaterInfo?.captureFocus?.(body, 'node-repeater-info', n.public_key);
       body.innerHTML = `
         <div class="node-full-card" style="padding:12px 16px;margin-bottom:8px">
           <div class="node-detail-name" style="font-size:20px" ${locodeAttr(n.name)}>${escapeHtml(n.name || '(unnamed)')}${dupBadge}</div>
@@ -1058,10 +1102,11 @@
           ${'configured_scope' in n && n.configured_scope !== null ? `<tr id="row-configured-scope"><td title="Region scopes this node has CONFIGURED, confirmed via an observer /neighbors report (status=responded) — concrete evidence, distinct from observed default scope and transported scopes (#1865).${n.configured_scope_at ? ' Last confirmed ' + escapeHtml(String(n.configured_scope_at)) + '.' : ''}">Configured scope <span style="color:var(--status-green-text)" role="img" aria-label="confirmed"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-check"/></svg></span></td><td>${n.configured_scope === '' ? '<span style="color:var(--text-muted)">none configured</span>' : `<code style="color:var(--link-color)">${escapeHtml(n.configured_scope)}</code>`}</td></tr>` : ''}
           ${window.NodePollReadings ? window.NodePollReadings.html(n, true) : ''}
           <tr><td>First Seen</td><td>${renderNodeTimestampHtml(n.first_seen)}</td></tr>
-          <tr><td>${renderPacketCountLabel('fullNodePacketCountHelp')}</td><td>${formatNodeCount(stats.totalTransmissions || stats.totalPackets || n.advert_count || 0)}${stats.totalObservations && stats.totalObservations !== (stats.totalTransmissions || stats.totalPackets) ? ' <span class="text-muted" style="font-size:0.85em">(seen ' + formatNodeCount(stats.totalObservations) + '×)</span>' : ''}</td></tr>
+          <tr><td>${renderPacketCountLabel('fullNodePacketCountHelp')}</td><td>${formatNodeCount(totalPackets)}${totalObservations !== null && totalObservations !== totalPackets ? ' <span class="text-muted" style="font-size:0.85em">(seen ' + formatNodeCount(totalObservations) + '×)</span>' : ''}</td></tr>
           <tr><td>Packets Today (UTC)</td><td>${formatNodeCount(stats.packetsToday || 0)}</td></tr>
           ${renderNodePathLength(stats, true)}
           ${hasLoc ? `<tr><td>Location</td><td>${Number(n.lat).toFixed(5)}, ${Number(n.lon).toFixed(5)}</td></tr>` : ''}
+          ${renderForeignAdvert(n, true)}
           ${renderHashPrefix(n, true)}
           ${renderNodeTemperature(n, true)}
           ${rfOn() ? `<tr><td title="LoRa radio settings this node last advertised to the MeshCore map">LoRa</td><td data-testid="node-detail-lora">${RfParams.detailHtml(rfFor(n), _rfParams.presets, Date.now(), rfDev(n))}</td></tr>` : ''}
@@ -1236,6 +1281,7 @@
         CSApi.fetch('/api/debug/affinity?node=' + encodeURIComponent(n.public_key), { headers: { 'X-API-Key': apiKey } })
           .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
           .then(function (data) {
+            if (!currentView()) return;
             var el = document.getElementById('affinityDebugContent');
             if (!el) return;
             var html = '';
@@ -1307,6 +1353,7 @@
             el.innerHTML = html;
           })
           .catch(function (err) {
+            if (!currentView()) return;
             var el = document.getElementById('affinityDebugContent');
             if (el) el.innerHTML = '<div class="text-muted" style="padding:8px">Failed to load debug data: ' + escapeHtml(err.message) + '</div>';
           });
@@ -1314,14 +1361,13 @@
 
       // Fetch paths through this node (full-screen view)
       api('/nodes/' + encodeURIComponent(n.public_key) + '/paths', { ttl: CLIENT_TTL.nodeDetail }).then(pathData => {
+        if (!currentView()) return;
         const el = document.getElementById('fullPathsContent');
         if (!el) return;
         if (!pathData || !pathData.paths || !pathData.paths.length) {
           el.innerHTML = '<div class="text-muted" style="padding:8px">No paths observed through this node</div>';
           return;
         }
-        document.querySelector('#fullPathsSection h4').textContent = `Paths Through This Node (${pathData.totalPaths} unique, ${pathData.totalTransmissions} transmissions)`;
-        const COLLAPSE_LIMIT = 10;
         const currentPubkey = n.public_key.toLowerCase();
         function renderPaths(paths) {
           return paths.map(p => {
@@ -1337,25 +1383,19 @@
             }).join(' → ');
             return `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:12px">
               <div>${chain}</div>
-              <div style="color:var(--text-muted);margin-top:2px">${p.count}× · last ${renderNodeTimestampHtml(p.lastSeen)} · <a href="#/packets/${p.sampleHash}" class="ch-analyze-link">View example packet →</a></div>
+              <div style="color:var(--text-muted);margin-top:2px">${formatNodeCount(p.count)}× · last ${renderNodeTimestampHtml(p.lastSeen)} · <a href="#/packets/${p.sampleHash}" class="ch-analyze-link">View example packet →</a></div>
             </div>`;
           }).join('');
         }
-        if (pathData.paths.length <= COLLAPSE_LIMIT) {
-          el.innerHTML = renderPaths(pathData.paths);
-        } else {
-          el.innerHTML = renderPaths(pathData.paths.slice(0, COLLAPSE_LIMIT)) +
-            `<button id="showAllFullPaths" class="btn-primary" style="margin-top:8px;font-size:11px;padding:4px 12px">Show all ${pathData.paths.length} paths</button>`;
-          document.getElementById('showAllFullPaths').addEventListener('click', function() {
-            el.innerHTML = renderPaths(pathData.paths);
-          });
-        }
+        renderNodePathList(el, pathData, renderPaths, 'showAllFullPaths');
       }).catch(() => {
+        if (!currentView()) return;
         const el = document.getElementById('fullPathsContent');
         if (el) el.innerHTML = '<div class="text-muted" style="padding:8px">Failed to load paths</div>';
       });
 
     } catch (e) {
+      if (!currentView()) return;
       // #1150: surface a real error state in BOTH the back-row title and the body
       // when /api/nodes/{pubkey} returns 404 (or any failure). Otherwise the title
       // stays "Loading…" forever and there's no link back to the Nodes list.
@@ -1365,8 +1405,8 @@
       // Checked before the title changes, so it never flashes "not found".
       if (is404 && window.ReportedNodes) {
         const rep = await window.ReportedNodes.load();
+        if (!currentView()) return;
         const hit = window.ReportedNodes.find(rep.nodes, pubkey);
-        if (document.getElementById('nodeFullBody') !== body) return;
         if (hit) {
           const t = document.querySelector('.node-full-title');
           if (t) t.textContent = (hit.name || hit.pubkey.slice(0, 12)) + ' (self-reported)';
@@ -1573,24 +1613,35 @@
     return _fleetSkew;
   }
 
-  // Build a map of lowercased name → count of distinct pubkeys sharing that name
+  const DUP_NAME_PREVIEW_LIMIT = 5;
+
+  // Deduplicate in one pass, preserving first-seen order for previews and links.
   function buildDupNameMap(allNodes) {
-    var map = {};
-    (allNodes || []).forEach(function(n) {
-      if (!n.name) return;
-      var key = n.name.toLowerCase();
-      if (!map[key]) map[key] = [];
-      if (map[key].indexOf(n.public_key) === -1) map[key].push(n.public_key);
-    });
+    const map = Object.create(null);
+    for (const n of allNodes || []) {
+      if (!n.name) continue;
+      const name = n.name.toLowerCase();
+      if (!map[name]) map[name] = new Set();
+      map[name].add(n.public_key);
+    }
+    for (const name of Object.keys(map)) map[name] = Array.from(map[name]);
     return map;
   }
 
-  function dupNameBadge(name, pubkey, dupMap) {
+  function dupNameBadge(name, pubkey, dupMap, peerCount) {
     if (!name || !dupMap) return '';
-    var keys = dupMap[name.toLowerCase()];
+    const keys = dupMap[name.toLowerCase()];
     if (!keys || keys.length <= 1) return '';
-    var others = keys.filter(function(k) { return k !== pubkey; });
-    var title = keys.length + ' nodes share this name (' + others.map(function(k) { return k.slice(0, 8) + '…'; }).join(', ') + ')';
+    const preview = [];
+    for (const key of keys) {
+      if (key !== pubkey) preview.push(key.slice(0, 8) + '…');
+      if (preview.length === DUP_NAME_PREVIEW_LIMIT) break;
+    }
+    // List rows belong to their group. A detail node can be outside the
+    // filtered list, so detail views supply the actual number of peers.
+    const remaining = (peerCount ?? keys.length - 1) - preview.length;
+    if (remaining > 0) preview.push(remaining + ' more');
+    const title = keys.length + ' nodes share this name (' + preview.join(', ') + ')';
     return ' <span class="dup-name-badge" title="' + escapeHtml(title) + '">(' + keys.length + ')</span>';
   }
 
@@ -1691,19 +1742,6 @@
         if (!n.name && !n.advert_count) return false;
         return true;
       });
-
-      // Ensure claimed nodes are always present even if not in current page
-      const myNodes = JSON.parse(localStorage.getItem('meshcore-my-nodes') || '[]');
-      const existingKeys = new Set(nodes.map(n => n.public_key));
-      const missing = myNodes.filter(mn => !existingKeys.has(mn.pubkey));
-      if (missing.length) {
-        const fetched = await Promise.allSettled(
-          missing.map(mn => api('/nodes/' + encodeURIComponent(mn.pubkey), { ttl: CLIENT_TTL.nodeDetail }))
-        );
-        fetched.forEach(r => {
-          if (r.status === 'fulfilled' && r.value && r.value.public_key) nodes.push(r.value);
-        });
-      }
 
       // Auto-sync claimed → favorites
       syncClaimedToFavorites();
@@ -2089,6 +2127,7 @@
             renderLastRelayed(n) +
             renderTrafficShare(n) +
             '<dt>Adverts</dt><dd>' + (n.advert_count != null ? formatNodeCount(n.advert_count) : '—') + '</dd>' +
+            renderForeignAdvert(n) +
             renderHashPrefix(n) +
             renderNodeTemperature(n) +
           '</dl>' +
@@ -2109,6 +2148,7 @@
     history.replaceState(null, '', '#/nodes/' + encodeURIComponent(pubkey));
     renderRows();
     const panel = document.getElementById('nodesRight');
+    window.CSRepeaterInfo?.captureFocus?.(panel, 'node-repeater-info-pane', pubkey);
     panel.classList.remove('empty');
     removeDetailMap();
     panel.innerHTML = '<div class="text-center text-muted" style="padding:40px">Loading…</div>';
@@ -2119,6 +2159,7 @@
       renderDetail(panel, data);
     } catch (e) {
       if (selectedKey !== pubkey || !panel.isConnected) return;
+      window.CSRepeaterInfo?.clearFocus?.('node-repeater-info-pane');
       panel.innerHTML = `<div class="text-muted">Error: ${e.message}</div>`;
     }
   }
@@ -2137,12 +2178,15 @@
     const lastHeard = effectiveLastHeardIso(n, stats);
     const si = getStatusInfo(n);
     const roleColor = si.roleColor;
-    const totalPackets = stats.totalTransmissions || stats.totalPackets || n.advert_count || 0;
+    const totalPackets = nodePacketTotal(stats, n.advert_count);
 
     const dupMap = buildDupNameMap(_allNodes);
-    const dupBadge = dupNameBadge(n.name, n.public_key, dupMap);
+    const keys = n.name && dupMap[n.name.toLowerCase()];
+    const peerCount = keys && keys.length - (keys.includes(n.public_key) ? 1 : 0);
+    const dupBadge = dupNameBadge(n.name, n.public_key, dupMap, peerCount);
 
     removeDetailMap(panel);
+    window.CSRepeaterInfo?.captureFocus?.(panel, 'node-repeater-info-pane', n.public_key);
     panel.innerHTML = `
       <button class="panel-close-btn" title="Close detail pane (Esc)"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-x"/></svg></button>
       <div class="node-detail">
@@ -2177,6 +2221,7 @@
             <dt>Packets Today (UTC)</dt><dd>${formatNodeCount(stats.packetsToday || 0)}</dd>
             ${renderNodePathLength(stats)}
             ${hasLoc ? `<dt>Location</dt><dd>${Number(n.lat).toFixed(5)}, ${Number(n.lon).toFixed(5)}</dd>` : ''}
+            ${renderForeignAdvert(n)}
             ${renderHashPrefix(n)}
             ${renderNodeTemperature(n)}
             ${rfOn() ? `<dt title="LoRa radio settings this node last advertised to the MeshCore map">LoRa</dt><dd data-testid="node-detail-lora">${RfParams.detailHtml(rfFor(n), _rfParams.presets, Date.now(), rfDev(n))}</dd>` : ''}
@@ -2308,17 +2353,15 @@
 
 
     // Fetch paths through this node
+    const el = panel.querySelector('#pathsContent');
+    if (!el) return;
     api('/nodes/' + encodeURIComponent(n.public_key) + '/paths', { ttl: CLIENT_TTL.nodeDetail }).then(pathData => {
-      const el = document.getElementById('pathsContent');
-      if (!el) return;
+      if (!el.isConnected) return;
       if (!pathData || !pathData.paths || !pathData.paths.length) {
         el.innerHTML = '<div class="text-muted" style="padding:8px">No paths observed through this node</div>';
         document.querySelector('#pathsSection h4').textContent = 'Paths Through This Node';
         return;
       }
-      document.querySelector('#pathsSection h4').textContent = `Paths Through This Node (${pathData.totalPaths} unique path${pathData.totalPaths !== 1 ? 's' : ''}, ${pathData.totalTransmissions} transmissions)`;
-      const COLLAPSE_LIMIT = 10;
-      const showAll = pathData.paths.length <= COLLAPSE_LIMIT;
       const currentPubkey = n.public_key.toLowerCase();
       function renderPaths(paths) {
         return paths.map(p => {
@@ -2330,22 +2373,13 @@
           }).join(' → ');
           return `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:12px">
             <div>${chain}</div>
-            <div style="color:var(--text-muted);margin-top:2px">${p.count}× · last ${renderNodeTimestampHtml(p.lastSeen)} · <a href="#/packets/${p.sampleHash}" class="ch-analyze-link">View example packet →</a></div>
+            <div style="color:var(--text-muted);margin-top:2px">${formatNodeCount(p.count)}× · last ${renderNodeTimestampHtml(p.lastSeen)} · <a href="#/packets/${p.sampleHash}" class="ch-analyze-link">View example packet →</a></div>
           </div>`;
         }).join('');
       }
-      if (showAll) {
-        el.innerHTML = renderPaths(pathData.paths);
-      } else {
-        el.innerHTML = renderPaths(pathData.paths.slice(0, COLLAPSE_LIMIT)) +
-          `<button id="showAllPaths" class="btn-primary" style="margin-top:8px;font-size:11px;padding:4px 12px">Show all ${pathData.paths.length} paths</button>`;
-        document.getElementById('showAllPaths').addEventListener('click', function() {
-          el.innerHTML = renderPaths(pathData.paths);
-        });
-      }
+      renderNodePathList(el, pathData, renderPaths, 'showAllPaths');
     }).catch(() => {
-      const el = document.getElementById('pathsContent');
-      if (el) el.innerHTML = '<div class="text-muted" style="padding:8px">Failed to load paths</div>';
+      if (el.isConnected) el.innerHTML = '<div class="text-muted" style="padding:8px">Failed to load paths</div>';
     });
   }
 

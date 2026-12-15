@@ -1847,6 +1847,9 @@ body.scroll-locked { overflow: hidden; }
 .mc-section { margin-bottom: 10px; }
 .mc-label { font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .3px; color: var(--text-muted); margin-bottom: 4px; }
 .mc-section label { display: block; padding: 2px 0; cursor: pointer; }
+/* Role legend glyph: the marker SVG from makeRoleMarkerSVG (roles.js), so the
+ * legend shows the same shape as the map. */
+.role-shape-glyph { display: inline-block; line-height: 0; vertical-align: middle; }
 .mc-section select { width: 100%; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
 .mc-jumps { display: flex; flex-wrap: wrap; gap: 4px; }
 .mc-jump-btn {
@@ -3142,6 +3145,10 @@ button.ch-item.ch-item-encrypted .ch-badge { filter: grayscale(0.6); }
 .tab-btn:hover { background: var(--hover-bg, rgba(0,0,0,.04)); }
 /* #1668 M2 — active tab was #fff on --accent (2.75:1 BLOCKER). */
 .tab-btn.active { background: var(--accent-strong); color: var(--text-on-accent); border-color: var(--accent-strong); }
+/* Section tabs of #/admin and #/account (page-tabs.js): links styled as .tab-btn, 48px touch targets. */
+.page-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+.page-tabs .tab-btn { display: inline-flex; align-items: center; min-height: 48px; text-decoration: none; box-sizing: border-box; }
+@media (pointer: fine) { .page-tabs .tab-btn { min-height: 36px; } }
 .stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 240px)); gap: 12px; margin-bottom: 16px; }
 .stat-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px; text-align: center; }
 .stat-value { font-size: 24px; font-weight: 700; color: var(--text); }
@@ -3593,7 +3600,7 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
      keeps the side-by-side flex layout untouched. */
   .node-top-row { position: relative; }
   .node-top-row .node-map-wrap { flex: 1 1 100%; }
-  .node-top-row .node-qr-wrap {
+  .node-top-row .node-map-wrap + .node-qr-wrap {
     position: absolute;
     bottom: 8px;
     right: 8px;
@@ -3608,11 +3615,11 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
     line-height: 0;
     margin: 0;
   }
-  .node-top-row .node-qr-wrap .node-qr svg { max-width: 72px; height: auto; }
+  .node-top-row .node-map-wrap + .node-qr-wrap .node-qr svg { max-width: 72px; height: auto; }
   /* Hide the redundant pubkey caption inside the overlay QR — it's already
      shown in the card above and would push the overlay too large. */
-  .node-top-row .node-qr-wrap .mono { display: none; }
-  [data-theme="dark"] .node-top-row .node-qr-wrap {
+  .node-top-row .node-map-wrap + .node-qr-wrap .mono { display: none; }
+  [data-theme="dark"] .node-top-row .node-map-wrap + .node-qr-wrap {
     background: var(--card-bg-translucent-dark, rgba(255, 255, 255, 0.4));
   }
 }

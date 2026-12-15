@@ -2466,7 +2466,7 @@ func (s *Server) handleAnalyticsRF(w http.ResponseWriter, r *http.Request) {
 		// completion of the RF recomputer. Otherwise the post-restart
 		// in-RAM slice is served until the next recompute tick, and
 		// the client pins it via CLIENT_TTL.analyticsRF.
-		if region == "" && area == "" && window.IsZero() {
+		if area == "" && window.IsZero() && len(normalizeRegionCodes(region)) == 0 {
 			s.store.analyticsRecomputerMu.RLock()
 			rc := s.store.recompRF
 			s.store.analyticsRecomputerMu.RUnlock()
@@ -2475,9 +2475,12 @@ func (s *Server) handleAnalyticsRF(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		writeJSON(w, s.store.GetAnalyticsRFWithWindow(region, area, window))
-		return
+		if result := s.store.GetAnalyticsRFWithWindow(region, area, window); result != nil {
+			writeJSON(w, result)
+			return
+		}
 	}
+	// The same empty payload covers a missing store and a region with no observers.
 	writeJSON(w, RFAnalyticsResponse{
 		SNR:            SignalStats{},
 		RSSI:           SignalStats{},
@@ -3078,9 +3081,11 @@ func (s *Server) handleObserverAnalytics(w http.ResponseWriter, r *http.Request)
 	// Single snapshot under RLock (#1481 P0-2), then five composable helpers
 	// off the snapshot. No behavior change; JSON output is byte-identical.
 	since := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	sinceNS := since.UnixNano()
 	var obsSnapshot []*StoreObs
 	var txByID map[int]*StoreTx
 	var pm *prefixMap
+	var directions ObserverDirectionCounts
 	if s.store.db != nil { // the node list comes from the database
 		_, pm = s.store.getCachedNodesAndPM()
 	}
@@ -3088,8 +3093,7 @@ func (s *Server) handleObserverAnalytics(w http.ResponseWriter, r *http.Request)
 		s.store.mu.RLock()
 		defer s.store.mu.RUnlock()
 		obsList := s.store.byObserver[id]
-		obsSnapshot = make([]*StoreObs, len(obsList))
-		copy(obsSnapshot, obsList)
+		obsSnapshot = make([]*StoreObs, 0, len(obsList))
 		// #1830: also resolve each referenced transmission's *StoreTx under
 		// this same RLock. s.store.byTxID is guarded by s.store.mu (writes
 		// from ingest/eviction); reading it after RUnlock — as the loop below
@@ -3099,14 +3103,21 @@ func (s *Server) handleObserverAnalytics(w http.ResponseWriter, r *http.Request)
 		// #2237: the values are copies (txAnalyticsFields), since the
 		// content-hash migration and the rewrite feed change tx.Hash and
 		// tx.DecodedJSON under the lock while the helpers below run without it.
-		txByID = make(map[int]*StoreTx, len(obsSnapshot))
-		for _, obs := range obsSnapshot {
+		txByID = make(map[int]*StoreTx, len(obsList))
+		for _, obs := range obsList {
+			// Skip cached expired or invalid (tsUnparsed) rows before copying
+			// their transmissions. Zero and tsReparse still need ParsedTime
+			// outside the lock. A later report can share the same TX (#2617).
+			if n := obs.tsUnixNano.Load(); n != 0 && n != tsReparse && n < sinceNS {
+				continue
+			}
+			obsSnapshot = append(obsSnapshot, obs)
 			if _, ok := txByID[obs.TransmissionID]; !ok {
 				txByID[obs.TransmissionID] = txAnalyticsFields(s.store.byTxID[obs.TransmissionID])
 			}
 		}
 	}()
-	filtered := make([]*StoreObs, 0, len(obsSnapshot))
+	filtered := obsSnapshot[:0]
 	for _, obs := range obsSnapshot {
 		t, ok := obs.ParsedTime()
 		if !ok {
@@ -3114,6 +3125,14 @@ func (s *Server) handleObserverAnalytics(w http.ResponseWriter, r *http.Request)
 		}
 		if t.Equal(since) || t.After(since) {
 			filtered = append(filtered, obs)
+			switch {
+			case obs.isOwnTransmission():
+				directions.TX++
+			case obs.Direction == "rx":
+				directions.RX++
+			default:
+				directions.Unknown++
+			}
 		}
 	}
 	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Timestamp > filtered[j].Timestamp })
@@ -3124,6 +3143,8 @@ func (s *Server) handleObserverAnalytics(w http.ResponseWriter, r *http.Request)
 		NodesTimeline:   buildNodesTimeline(filtered, days, txByID, pm),
 		SnrDistribution: buildSnrDistribution(filtered),
 		RecentPackets:   buildRecentPackets(s.store, filtered, 20, txByID),
+
+		ReportsByDirection: directions,
 	}
 	now := time.Now()
 	resp.Timeline = fillTimelineGaps(resp.Timeline, days, now)

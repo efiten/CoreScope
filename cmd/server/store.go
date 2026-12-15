@@ -6146,7 +6146,19 @@ func (s *PacketStore) GetAnalyticsRF(region, area string) map[string]interface{}
 
 // GetAnalyticsRFWithWindow returns RF analytics bounded by an optional
 // time window (issue #842). Zero TimeWindow = all data (backwards compatible).
+// A region with no observers returns nil for the handler's empty RF response.
 func (s *PacketStore) GetAnalyticsRFWithWindow(region, area string, window TimeWindow) map[string]interface{} {
+	// Resolve once before the RF cache: a region can lose its last observer
+	// while a previous RF result is still cached (#2630). Never scan or cache
+	// the whole network for an unmatched code.
+	region = strings.Join(normalizeRegionCodes(region), ",")
+	var regionObs map[string]bool
+	if region != "" {
+		regionObs = s.resolveRegionObservers(region)
+		if len(regionObs) == 0 {
+			return nil
+		}
+	}
 	if region == "" && area == "" && window.IsZero() {
 		s.analyticsRecomputerMu.RLock()
 		rc := s.recompRF
@@ -6175,7 +6187,7 @@ func (s *PacketStore) GetAnalyticsRFWithWindow(region, area string, window TimeW
 	s.cacheMisses++
 	s.cacheMu.Unlock()
 
-	result := s.computeAnalyticsRF(region, area, window)
+	result := s.computeAnalyticsRF(regionObs, area, window)
 
 	s.cacheMu.Lock()
 	s.rfCache[cacheKey] = &cachedResult{data: result, expiresAt: time.Now().Add(s.rfCacheTTL)}
@@ -6184,14 +6196,10 @@ func (s *PacketStore) GetAnalyticsRFWithWindow(region, area string, window TimeW
 	return result
 }
 
-func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow) map[string]interface{} {
+func (s *PacketStore) computeAnalyticsRF(regionObs map[string]bool, area string, window TimeWindow) map[string]interface{} {
 	var areaNodes map[string]bool
 	if area != "" {
 		areaNodes = s.resolveAreaNodes(area)
-	}
-	var regionObs map[string]bool
-	if region != "" {
-		regionObs = s.resolveRegionObservers(region)
 	}
 
 	s.mu.RLock()
@@ -6230,7 +6238,6 @@ func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow)
 				if !window.Includes(obs.Timestamp) {
 					continue
 				}
-				totalObs++
 				tx := s.byTxID[obs.TransmissionID]
 				if areaNodes != nil && tx != nil {
 					d := tx.ParsedDecoded()
@@ -6242,6 +6249,7 @@ func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow)
 						continue
 					}
 				}
+				totalObs++
 				hash := ""
 				if tx != nil {
 					hash = tx.Hash
@@ -6260,8 +6268,9 @@ func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow)
 					}
 				}
 
-				// SNR/RSSI
-				if obs.SNR != nil {
+				// TX reports count as traffic but carry no reception samples.
+				includeSignal := !obs.isOwnTransmission()
+				if includeSignal && obs.SNR != nil {
 					snrVals = append(snrVals, *obs.SNR)
 					typeName := "UNK"
 					if tx != nil && tx.PayloadType != nil {
@@ -6293,7 +6302,7 @@ func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow)
 						sigTime[hr].count++
 					}
 				}
-				if obs.RSSI != nil {
+				if includeSignal && obs.RSSI != nil {
 					rssiVals = append(rssiVals, *obs.RSSI)
 				}
 
@@ -6377,7 +6386,8 @@ func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow)
 						}
 					}
 
-					if obs.SNR != nil {
+					includeSignal := !obs.isOwnTransmission()
+					if includeSignal && obs.SNR != nil {
 						snr := *obs.SNR
 						snrVals = append(snrVals, snr)
 						entry := snrByType[typeName]
@@ -6405,7 +6415,7 @@ func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow)
 							st.count++
 						}
 					}
-					if obs.RSSI != nil {
+					if includeSignal && obs.RSSI != nil {
 						rssiVals = append(rssiVals, *obs.RSSI)
 					}
 
@@ -6423,10 +6433,11 @@ func (s *PacketStore) computeAnalyticsRF(region, area string, window TimeWindow)
 			} else {
 				// Legacy: transmission without observations
 				totalObs++
-				if tx.SNR != nil {
+				includeSignal := !isObserverTX(tx.Direction)
+				if includeSignal && tx.SNR != nil {
 					snrVals = append(snrVals, *tx.SNR)
 				}
-				if tx.RSSI != nil {
+				if includeSignal && tx.RSSI != nil {
 					rssiVals = append(rssiVals, *tx.RSSI)
 				}
 				ts := tx.FirstSeen
@@ -8899,21 +8910,14 @@ func (s *PacketStore) computeMultiByteCapability(adopterHashSizes map[string]int
 		for pfx, entries := range nodePrefixes {
 			txList := s.byPathHop[pfx]
 			for _, tx := range txList {
-				if tx.RawHex == "" || len(tx.RawHex) < 4 {
+				// TRACE requests hops in the payload and records SNR in
+				// the header path. PATH carries ordinary hashes (#714, #2606).
+				if tx.PayloadType != nil && *tx.PayloadType == PayloadTRACE {
 					continue
 				}
-				// Skip TRACE packets (payload_type 8) — they carry hash size in
-				// TRACE flags, not the repeater's compile-time PATH_HASH_SIZE.
-				// Pre-1.14 repeaters can forward multi-byte TRACEs, creating
-				// false positives for "suspected" capability. See #714.
-				if tx.PayloadType != nil && *tx.PayloadType == 8 {
-					continue
-				}
-				_, actualPathByte, ok := packetpath.PathByte(tx.RawHex)
-				if !ok {
-					continue
-				}
-				hs := int((actualPathByte>>6)&0x3) + 1
+				// HashSize also checks the wire type for older rows without
+				// payload_type. It reads only the header and path byte.
+				hs := packetpath.HashSize(tx.RawHex)
 				if hs < 2 {
 					continue
 				}
@@ -9540,13 +9544,16 @@ func (s *PacketStore) GetNodeAnalytics(pubkey string, days int) (*NodeAnalyticsR
 			obsMap[p.ObserverID] = o
 		}
 		o.count++
-		if p.SNR != nil {
-			o.snrSum += *p.SNR
-			o.snrCount++
-		}
-		if p.RSSI != nil {
-			o.rssiSum += *p.RSSI
-			o.rssiCount++
+		// TX reports count toward activity but carry no reception measurements.
+		if !isObserverTX(p.Direction) {
+			if p.SNR != nil {
+				o.snrSum += *p.SNR
+				o.snrCount++
+			}
+			if p.RSSI != nil {
+				o.rssiSum += *p.RSSI
+				o.rssiCount++
+			}
 		}
 		if p.FirstSeen < o.first {
 			o.first = p.FirstSeen

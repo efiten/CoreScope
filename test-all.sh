@@ -65,6 +65,8 @@ node tests/unit/test-static-build.js
 node tests/unit/test-web-container.js
 node tests/unit/test-theme-url-param-2236.js
 node tests/unit/test-fetch-all-nodes-pagination.js
+node tests/unit/test-throttled-refresher.js
+node tests/unit/test-map-node-load-order.js
 node tests/unit/test-fluid-scaffolding.js
 node tests/unit/test-frontend-helpers.js
 node tests/unit/test-tools-landing-planner.js
@@ -82,6 +84,7 @@ node tests/unit/test-issue-1189-composed-cell.js
 node tests/unit/test-issue-1189-live-iata-badge.js
 node tests/unit/test-issue-1279-p2-code-filter.js
 node tests/unit/test-issue-1293-marker-shapes.js
+node tests/unit/test-role-legend-shapes.js
 node tests/unit/test-issue-1356-map-a11y.js
 node tests/unit/test-issue-1360-pill-letter-count.js
 node tests/unit/test-issue-1361-cb-presets.js
@@ -166,6 +169,7 @@ node tests/unit/test-issue-1770-mobile-row-clamp.js
 node tests/unit/test-issue-1789-observer-firmware-cols.js
 node tests/unit/test-issue-1825-observer-node-cross-links.js
 node tests/unit/test-issue-1833-legend-toggle-vcr-offset.js
+node tests/unit/test-live-overlay-clearance.js
 node tests/unit/test-issue-1836-crossnav-case-normalization.js
 node tests/unit/test-issue-1843-node-qr-quiet-zone.js
 node tests/unit/test-issue-1846-observers-width.js
