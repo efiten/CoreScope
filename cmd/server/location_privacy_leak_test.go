@@ -809,8 +809,16 @@ func leakRouteParams(f *lkFixture) map[string][]lkRequest {
 		"/api/nodes/clock-skew":     get("/api/nodes/clock-skew"),
 		"/api/nodes/neighbor-rank": want(rep, "/api/nodes/neighbor-rank", "/api/nodes/neighbor-rank?role=repeater&focus="+rep,
 			"/api/nodes/neighbor-rank?q=leak&limit=2"),
-		"/api/observers/clock-skew":   get("/api/observers/clock-skew"),
-		"/api/nodes/{pubkey}":         want("Leak", "/api/nodes/"+rep, "/api/nodes/"+comp, "/api/nodes/"+rel, "/api/nodes/"+obs),
+		"/api/observers/clock-skew": get("/api/observers/clock-skew"),
+		"/api/nodes/{pubkey}":       want("Leak", "/api/nodes/"+rep, "/api/nodes/"+comp, "/api/nodes/"+rel, "/api/nodes/"+obs),
+		// Fork-only routes.
+		"/api/nodes/{pubkey}/scopes":  get("/api/nodes/" + rep + "/scopes"),
+		"/api/nodes/declared-regions": get("/api/nodes/declared-regions"),
+		// Names and Discord links only, and 404 while meshmapOwners is off (as here).
+		"/api/meshmap/owners": {{path: "/api/meshmap/owners", status: http.StatusNotFound}},
+		// NOT CHECKED: 404 because the fixture has clientUplink off and no
+		// client_uplink_pings. Its hex cells come from companion GPS, like /api/rx-coverage.
+		"/api/uplink-coverage":        {{path: "/api/uplink-coverage?bbox=" + lkAreaBBox + "&z=18", status: http.StatusNotFound}},
 		"/api/nodes/{pubkey}/health":  want("Leak", "/api/nodes/"+rep+"/health", "/api/nodes/"+comp+"/health"),
 		"/api/nodes/{pubkey}/paths":   want(rep, "/api/nodes/"+rep+"/paths", "/api/nodes/"+rel+"/paths"),
 		"/api/nodes/{pubkey}/battery": get("/api/nodes/" + rep + "/battery"),
