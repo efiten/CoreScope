@@ -1700,6 +1700,7 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
     ctx.CLIENT_TTL = { nodeList: 90000, nodeDetail: 240000, nodeHealth: 240000 };
     ctx.RegionFilter = { init() {}, onChange() { return () => {}; }, getRegionParam() { return ''; }, offChange() {} };
     ctx.AreaFilter = { init() {}, onChange() { return () => {}; }, getAreaParam() { return ''; }, offChange() {} };
+    ctx.locodeAttr = () => ''; // fork-only locode helper (public/locode.js), not loaded here
 
     // Track API calls and cache invalidation
     let apiCallCount = 0;
