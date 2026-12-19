@@ -42,7 +42,7 @@ func routeDescriptions() map[string]routeMeta {
 	return map[string]routeMeta{
 		// Config
 		"GET /api/config/cache":              {Summary: "Get cache configuration", Tag: "config"},
-		"GET /api/config/client":             {Summary: "Get client configuration", Description: "Frontend configuration. `clientRxAppUrl` is present only when clientRxCoverage is enabled and clientRxCoverage.appUrl is an absolute https URL; the coverage page shows it as a QR code.", Tag: "config"},
+		"GET /api/config/client":             {Summary: "Get client configuration", Description: "Frontend configuration. `clientRxAppUrl` is present only when clientRxCoverage is enabled and clientRxCoverage.appUrl is an absolute https URL; the coverage page shows it as a QR code. `locationPrivacy` ({enabled, radiusM}) is present only when location privacy is on: served node positions are then approximate, within radiusM metres.", Tag: "config"},
 		"GET /api/config/regions":            {Summary: "Get configured regions", Tag: "config"},
 		"GET /api/config/region-quick-picks": {Summary: "Get region quick picks", Description: "Named groups of region (IATA) codes from config regionQuickPicks, offered as one-tap choices by the region filter. Always a list; empty when none are configured.", Tag: "config"},
 		"GET /api/config/theme":              {Summary: "Get theme configuration", Description: "Returns color maps, CSS variables, and theme defaults.", Tag: "config"},
@@ -224,7 +224,7 @@ func routeDescriptions() map[string]routeMeta {
 			QueryParams: []paramMeta{
 				{Name: "days", Description: "Lookback window in days (default 7, clamped 1-365)", Type: "integer"},
 			}},
-		"GET /api/nodes/{pubkey}/reach": {Summary: "Get observed node reach", Description: "Directional links and direct observers for a 64-character hex public key. The observation scan is capped at 200,000 matching receptions and excludes TX reports. Hops count when they certainly name one relay (pathTrust applies). Neighbor degree and rank use every edge in the neighbour graph, whatever the window. Returns 400 for a malformed key, 404 for an unknown or hidden node, 429 with Retry-After when a cold report must be retried, or 500 when report computation fails.", Tag: "nodes",
+		"GET /api/nodes/{pubkey}/reach": {Summary: "Get observed node reach", Description: "Directional links and direct observers for a 64-character hex public key. The report uses up to 200,000 matching receptions and excludes TX reports. Check window.truncated for partial results. Hops count when they certainly name one relay (pathTrust applies). Neighbor degree and rank use every edge in the neighbour graph, whatever the window. Returns 400 for a malformed key, 404 for an unknown or hidden node, 429 with Retry-After when a cold report must be retried, or 500 when report computation fails.", Tag: "nodes",
 			QueryParams: []paramMeta{{Name: "days", Type: "integer", Description: "Lookback in days. Missing or non-integer values use 7. Parsed integers are clamped to 1–30."}}, Response: schemaRef("NodeReachResponse")},
 		"GET /api/nodes/{pubkey}/neighbors": {Summary: "Get node neighbors", Description: "Returns the queried node's first-hop neighbors with affinity scores and observation metadata (count, SNR, distance, observers). Ambiguous edges carry candidate pubkeys: no candidate is picked. An edge over 100 km counts only with a 3-byte path hash or a direct reception.", Tag: "nodes", Response: schemaRef("NodeNeighborsResponse")},
 
@@ -257,6 +257,14 @@ func routeDescriptions() map[string]routeMeta {
 				{Name: "rx", Description: "Only this companion's receptions (and, with gaps=1, its own track)", Type: "string"},
 				{Name: "gaps", Description: "1 = add cells driven through with nothing received", Type: "string"},
 			}},
+		"GET /api/rx-leaderboard": {
+			Summary: "Rank mobile observers by RX coverage", Tag: "coverage", Response: schemaRef("RxLeaderboardResponse"),
+			Description: "Rankings use at most the 500,000 most recent receptions in the window, so results can be partial. The server omits entries on the observer blacklist before applying the limit. " +
+				"Errors use text/plain. The server returns 404 when clientRxCoverage is disabled, 503 when the database is unavailable and 500 when the query fails.",
+			QueryParams: []paramMeta{
+				{Name: "days", Type: "integer", Description: "Lookback in days. Missing or non-integer values use 7. Parsed integers are clamped to 1–30."},
+				{Name: "limit", Type: "integer", Description: "Maximum observers to return (1–100). Missing, non-integer or out-of-range values use 20."},
+			}},
 		"GET /api/scope-audit": {Summary: "Network-wide scope audit", Description: "For every repeater that has answered a declared-regions request: the regions it declares, which of those it has NOT been observed forwarding in the window, which scopes it forwards without declaring, and whether it forwards unscoped floods while omitting the '*' wildcard. '*' is never listed as a region — it governs unscoped floods, not a scope. Repeaters never successfully asked are absent rather than shown as declaring nothing. Rows with missing regions sort first; a short window is weak evidence, since a quiet region simply has no traffic.", Tag: "analytics",
 			QueryParams: []paramMeta{
 				{Name: "window", Description: "Time window: 1h, 24h, or 7d (default 24h)", Type: "string"},
@@ -272,6 +280,15 @@ func routeDescriptions() map[string]routeMeta {
 		// Analytics
 		"GET /api/analytics/roles": {Summary: "Node roles and clock-skew statistics", Description: "Groups this instance's cached node roster by role. Query parameters do not filter the result. Results may lag newly loaded data. An unavailable store or empty roster returns totalNodes: 0 and roles: []. Responses use Cache-Control: no-store.", Tag: "analytics", Response: schemaRef("RoleAnalyticsResponse")},
 		"GET /api/analytics/rf":    {Summary: "RF analytics", Description: "SNR/RSSI distributions and statistics.", Tag: "analytics"},
+		"GET /api/analytics/relay-airtime-share": {
+			Summary: "Estimated relay airtime by payload type", Tag: "analytics", Response: schemaRef("RelayAirtimeShareResponse"),
+			Description: "Compares packet counts with estimated relay airtime. Filters packets by first-seen time, then counts each nonempty hash once. ADVERT rows split by routing evidence, which can include observations outside the window. If the packet store is unavailable, returns empty rows and zero totals without a preset.",
+			QueryParams: []paramMeta{
+				{Name: "window", Type: "string", Description: "Look back 1h, 24h (1d), 3d, 7d (1w) or 30d. An omitted or unrecognized value selects all retained data. A nonempty from or to overrides window even if invalid."},
+				{Name: "from", Type: "string", Description: "Inclusive RFC3339 start time. Fractional seconds are truncated, so the range starts at the beginning of that second. An omitted or invalid value leaves the absolute range open at the start."},
+				{Name: "to", Type: "string", Description: "Inclusive RFC3339 end time. Fractional seconds are truncated, so packets later in that second are excluded. An omitted or invalid value leaves the absolute range open at the end."},
+			},
+		},
 		"GET /api/analytics/observer-comparison": {
 			Summary: "Compare receivers with a reference observer", Tag: "analytics",
 			Description: "Distinct received transmissions during the last 24 hours. Regions share a reference snapshot for up to 30 seconds. Cold comparisons and Reach reports share two scan slots and eight queue places. A full queue or a three-second wait without a slot returns HTTP 429 with Retry-After. Shared counts include transmissions with missing SNR. snrDelta is the mean peer minus reference SNR in dB over snrPairs shared transmissions with both measurements, averaging each receiver's repeated receptions first. Returns an empty peers array when only the reference is visible.",
@@ -281,7 +298,7 @@ func routeDescriptions() map[string]routeMeta {
 		"GET /api/analytics/topology":        {Summary: "Network topology", Description: "Hop-count distribution and route analysis.", Tag: "analytics"},
 		"GET /api/analytics/channels":        {Summary: "Channel analytics", Description: "Message counts and activity per channel.", Tag: "analytics"},
 		"GET /api/analytics/distance":        {Summary: "Distance analytics", Description: "Lengths of the links between consecutive nodes in flood paths whose hops are all certain. Takes region and area.", Tag: "analytics"},
-		"GET /api/analytics/hash-sizes":      {Summary: "Hash size analysis", Description: "Distribution of hash prefix sizes across the network.", Tag: "analytics"},
+		"GET /api/analytics/hash-sizes":      {Summary: "Hash size analysis", Description: "Distribution of hash prefix sizes across the network. window (or from/to) limits total, distribution, hourly and topHops; multiByteNodes and distributionByRepeaters always cover all retained data.", Tag: "analytics"},
 		"GET /api/analytics/hash-collisions": {Summary: "Hash collision detection", Description: "Identifies nodes sharing hash prefixes.", Tag: "analytics"},
 		"GET /api/analytics/subpaths":        {Summary: "Subpath analysis", Description: "The most travelled runs of relays in flood paths whose hops are all certain. Takes region and window (or from/to).", Tag: "analytics"},
 		"GET /api/analytics/subpaths-bulk":   {Summary: "Bulk subpath analysis", Description: "Several length ranges of /api/analytics/subpaths in one scan: groups=min-max:limit,... Takes region and window (or from/to).", Tag: "analytics"},
@@ -384,6 +401,23 @@ func componentSchemas() map[string]interface{} {
 						"id": {Type: "string"}, "name": {Type: "string"},
 						"total": {Type: "integer"}, "shared": {Type: "integer"},
 						"snrPairs": {Type: "integer"}, "snrDelta": {Type: "number", Nullable: true},
+					},
+				}},
+			},
+		},
+		"RxLeaderboardResponse": openAPISchema{
+			Type: "object", Required: []string{"days", "observers"},
+			Properties: map[string]openAPISchema{
+				"days": {Type: "integer", Description: "Effective lookback window in days."},
+				"observers": {Type: "array", MaxItems: 100, Description: "Sorted by score descending, then receptions descending, then pubkey ascending. Empty array when no observers qualify.", Items: &openAPISchema{
+					Type: "object", Required: []string{"pubkey", "name", "receptions", "nodes", "cells", "score"},
+					Properties: map[string]openAPISchema{
+						"pubkey":     {Type: "string", Description: "Observer public key."},
+						"name":       {Type: "string", Description: "Advertised name or, if absent, the companion's reported name. Empty when unknown, hidden or on the node blacklist."},
+						"receptions": {Type: "integer", Description: "Receptions counted for this observer."},
+						"nodes":      {Type: "integer", Description: "Distinct nodes identified with certainty."},
+						"cells":      {Type: "integer", Description: "Distinct hex cells covered. Location privacy groups fixes at privacy cell centres and caps the hex resolution."},
+						"score":      {Type: "number", Format: "double", Description: "Each covered cell adds 1/N, where N counts observers in that cell before limiting results, excluding those on the observer or node blacklist. Cells with N = 0 add nothing."},
 					},
 				}},
 			},
@@ -512,6 +546,38 @@ func componentSchemas() map[string]interface{} {
 						"noClockCount":     {Type: "integer", Description: "Nodes whose clock-skew severity is no_clock. Does not count nodes with missing clock-skew data."},
 					},
 				}},
+			},
+		},
+		"RelayAirtimeShareResponse": openAPISchema{
+			Type: "object", Required: []string{"rows", "total_count", "total_score", "window", "cached"},
+			Properties: map[string]openAPISchema{
+				"rows": {Type: "array", Description: "Groups ordered by descending airtime_pct. Empty when no packets qualify.", Items: &openAPISchema{
+					Type: "object", Required: []string{"payload_type", "type", "count", "count_pct", "score", "airtime_pct"},
+					Properties: map[string]openAPISchema{
+						"payload_type": {Type: "string", Description: "Payload type name, or UNK for an unknown code."},
+						"type":         {Type: "integer", Description: "Numeric payload type code."},
+						"advert_kind":  {Type: "string", Enum: []string{"flood", "zero_hop", "mixed", "other"}, Description: "Routing evidence for ADVERT packets. Omitted for other payload types."},
+						"count":        {Type: "integer", Description: "Packets in this group, including those with no observed relays."},
+						"count_pct":    {Type: "number", Description: "Group count as a percentage of total_count."},
+						"score":        {Type: "integer", Format: "int64", Description: "Estimated relay airtime in nanoseconds. Each packet contributes its LoRa time on air multiplied by the number of distinct hop prefixes across its observed paths. The originating transmission is excluded."},
+						"airtime_pct":  {Type: "number", Description: "Group score as a percentage of total_score, or zero when total_score is zero."},
+					},
+				}},
+				"total_count": {Type: "integer", Description: "Packet count across all groups."},
+				"total_score": {Type: "integer", Format: "int64", Description: "Sum of all group scores in nanoseconds."},
+				"window":      {Type: "string", Description: "Requested relative window label, preserving aliases. Empty for absolute or unbounded ranges and when the store is unavailable."},
+				"cached":      {Type: "boolean", Description: "True when the server reused a cached result for this time window."},
+				"preset": {Type: "object", Description: "LoRa settings assumed for the airtime estimate. Omitted when the store is unavailable.",
+					Required: []string{"freq_hz", "bw_khz", "sf", "cr", "preamble", "source"},
+					Properties: map[string]openAPISchema{
+						"freq_hz":  {Type: "number", Description: "Radio frequency in Hz."},
+						"bw_khz":   {Type: "number", Description: "Bandwidth in kHz."},
+						"sf":       {Type: "integer", Description: "Spreading factor."},
+						"cr":       {Type: "integer", Description: "Denominator of the 4/N coding rate."},
+						"preamble": {Type: "integer", Description: "Preamble length in symbols."},
+						"source":   {Type: "string", Enum: []string{presetSourceConfig, presetSourceObservers, presetSourceDefault}, Description: "Source of the airtime settings. A frequency override alone leaves the source unchanged."},
+					},
+				},
 			},
 		},
 		"FleetClockSkewResponse": openAPISchema{
@@ -650,9 +716,10 @@ func componentSchemas() map[string]interface{} {
 						"configured_scope_at": {Type: "string", Description: "Time of the confirmed scope reading, when available."},
 					},
 				},
-				"window": {Type: "object", Required: []string{"days", "since"}, Properties: map[string]openAPISchema{
-					"days":  {Type: "integer", Description: "Lookback after clamping to 1–30 days."},
-					"since": {Type: "string", Format: "date-time", Description: "Inclusive UTC cutoff used to select observations. Retained history and the scan cap can limit the evidence available."},
+				"window": {Type: "object", Required: []string{"days", "since", "truncated"}, Properties: map[string]openAPISchema{
+					"days":      {Type: "integer", Description: "Lookback after clamping to 1–30 days."},
+					"since":     {Type: "string", Format: "date-time", Description: "Inclusive UTC cutoff used to select observations. Retained history and the scan cap can limit the evidence available."},
+					"truncated": {Type: "boolean", Description: "True only when more than 200,000 receptions matched. Links and counts may then omit observations from any part of the requested window."},
 				}},
 				"reliable_tokens":  {Type: "array", Items: &openAPISchema{Type: "string", Pattern: "^([0-9A-F]{2}){1,3}$"}, Description: "Sorted 1-, 2- or 3-byte uppercase hex prefixes that resolve uniquely to this node among relay-capable nodes."},
 				"min_prefix_bytes": {Type: "integer", Description: "Shortest path prefix, in bytes, that Reach accepts (pathTrust.minHashBytesForMapping; 1 = all lengths)."},

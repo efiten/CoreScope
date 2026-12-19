@@ -626,6 +626,9 @@ func (s *PacketStore) scanAndMergeChunk(rows *sql.Rows, relays *relayLoader) (in
 				DecodedJSON: nullStrVal(decodedJSON),
 				ScopeName:   nullStrPtr(scopeName),
 			}
+			// Location privacy: keep only the served form (packet_redact.go).
+			s.markShiftedCopy(tx) // before redaction blanks RawHex
+			redactStoreTx(s.db.locationFuzzer(), tx)
 			s.byHash[hashStr] = tx
 			s.packets = append(s.packets, tx)
 			s.byTxID[txID] = tx

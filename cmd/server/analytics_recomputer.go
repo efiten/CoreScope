@@ -360,7 +360,7 @@ func (s *PacketStore) StartAnalyticsRecomputers(defaultInterval time.Duration, o
 	)
 	s.recompChannels = newAnalyticsRecomputer(
 		"channels", pickInterval(ov.Channels, defaultInterval),
-		func() interface{} { return s.computeAnalyticsChannels("", "", TimeWindow{}) },
+		func() interface{} { return s.computeAnalyticsChannels(nil, "", TimeWindow{}) },
 	)
 	s.recompHashCollisions = newAnalyticsRecomputer(
 		"hash-collisions", pickInterval(ov.HashCollisions, defaultInterval),
@@ -368,7 +368,7 @@ func (s *PacketStore) StartAnalyticsRecomputers(defaultInterval time.Duration, o
 	)
 	s.recompHashSizes = newAnalyticsRecomputer(
 		"hash-sizes", pickInterval(ov.HashSizes, defaultInterval),
-		func() interface{} { return s.computeAnalyticsHashSizesWithCapability("", "") },
+		func() interface{} { return s.computeAnalyticsHashSizesWithCapability("", "", TimeWindow{}) },
 	)
 	s.recompRoles = newAnalyticsRecomputer(
 		"roles", pickInterval(ov.Roles, defaultInterval),
