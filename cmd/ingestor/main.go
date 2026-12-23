@@ -973,7 +973,8 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 	// Filters must still log or count drops only after JSON validation.
 	if clientTopic && len(cfg.ObserverBlacklist) == 0 && store.linkedCompanions == nil &&
 		!cfg.ClientRxCoverageEnabled() && !cfg.ClientRfSamplesEnabled() &&
-		!cfg.ClientRegionsEnabled() && !cfg.ClientNodeNamesEnabled() {
+		!cfg.ClientRegionsEnabled() && !cfg.ClientNodeNamesEnabled() &&
+		!cfg.ClientUplinkEnabled() {
 		return
 	}
 
