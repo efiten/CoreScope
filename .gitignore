@@ -49,3 +49,5 @@ deploy-staging.sh
 # the ingestor consumes it (cmd/ingestor/prune_geofilter.go). Never commit it.
 cmd/server/prune-requests/
 test-results/map-perf/
+test-results/api-bench/
+scripts/api-bench/__pycache__/

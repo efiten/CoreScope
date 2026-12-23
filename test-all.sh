@@ -23,6 +23,7 @@ node tests/unit/test-subpath-signal-rounding.js
 node tests/unit/test-anl1-tooltip-render.js
 node tests/unit/test-anonymous-mode.js
 node tests/unit/test-api-base.js
+node tests/unit/test-api-bench.js
 node tests/unit/test-area-filter.js
 node tests/unit/test-beta-ui.js
 node tests/unit/test-channel-color-picker.js
@@ -232,6 +233,8 @@ node tests/unit/test-observer-menu-interactions.js
 node tests/unit/test-observer-naive-clock-1478.js
 node tests/unit/test-observer-detail-ownership.js
 node tests/unit/test-observer-search-filter.js
+node tests/unit/test-observer-role.js
+node tests/unit/test-table-sort-empty-last.js
 node tests/unit/test-observers-headings.js
 node tests/unit/test-observer-bucket-labels.js
 node tests/unit/test-observer-list-labels.js

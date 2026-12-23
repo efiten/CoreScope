@@ -1215,8 +1215,9 @@ func (s *Server) handlePerfReset(w http.ResponseWriter, r *http.Request) {
 const maxMultiNodePubkeys = 50
 
 func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
+	params := r.URL.Query()
 	// Multi-node filter: comma-separated pubkeys (Node.js parity)
-	if nodesParam := r.URL.Query().Get("nodes"); nodesParam != "" {
+	if nodesParam := params.Get("nodes"); nodesParam != "" {
 		pubkeys := strings.Split(nodesParam, ",")
 		var cleaned []string
 		for _, pk := range pubkeys {
@@ -1233,7 +1234,7 @@ func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		order := "DESC"
-		if r.URL.Query().Get("order") == "asc" {
+		if params.Get("order") == "asc" {
 			order = "ASC"
 		}
 		lim := queryLimit(r, 50, s.cfg.ListLimits.PacketsMax)
@@ -1242,11 +1243,11 @@ func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 		if s.store != nil {
 			result = s.store.QueryMultiNodePackets(cleaned,
 				lim, queryOffset(r),
-				order, r.URL.Query().Get("since"), r.URL.Query().Get("until"))
+				order, params.Get("since"), params.Get("until"))
 		} else {
 			result, err = s.db.QueryMultiNodePackets(cleaned,
 				lim, queryOffset(r),
-				order, r.URL.Query().Get("since"), r.URL.Query().Get("until"))
+				order, params.Get("since"), params.Get("until"))
 		}
 		if err != nil {
 			writeInternalError(w, r, err)
@@ -1261,32 +1262,32 @@ func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 	q := PacketQuery{
 		Limit:              queryLimit(r, 50, s.cfg.ListLimits.PacketsMax),
 		Offset:             queryOffset(r),
-		Observer:           r.URL.Query().Get("observer"),
-		ExcludeTx:          r.URL.Query().Get("excludeTx") == "true",
-		Hash:               r.URL.Query().Get("hash"),
-		Since:              r.URL.Query().Get("since"),
-		Until:              r.URL.Query().Get("until"),
-		Region:             r.URL.Query().Get("region"),
-		Node:               r.URL.Query().Get("node"),
-		Channel:            r.URL.Query().Get("channel"),
+		Observer:           params.Get("observer"),
+		ExcludeTx:          params.Get("excludeTx") == "true",
+		Hash:               params.Get("hash"),
+		Since:              params.Get("since"),
+		Until:              params.Get("until"),
+		Region:             regionParam(r),
+		Node:               params.Get("node"),
+		Channel:            params.Get("channel"),
 		Area:               s.areaParam(r),
-		Radio:              canonicalRadio(r.URL.Query().Get("radio")),
+		Radio:              canonicalRadio(params.Get("radio")),
 		Order:              "DESC",
-		ExpandObservations: r.URL.Query().Get("expand") == "observations",
+		ExpandObservations: params.Get("expand") == "observations",
 	}
-	if r.URL.Query().Get("order") == "asc" {
+	if params.Get("order") == "asc" {
 		q.Order = "ASC"
 	}
-	if v := r.URL.Query().Get("type"); v != "" {
+	if v := params.Get("type"); v != "" {
 		t, _ := strconv.Atoi(v)
 		q.Type = &t
 	}
-	if v := r.URL.Query().Get("route"); v != "" {
+	if v := params.Get("route"); v != "" {
 		t, _ := strconv.Atoi(v)
 		q.Route = &t
 	}
 
-	if r.URL.Query().Get("groupByHash") == "true" {
+	if params.Get("groupByHash") == "true" {
 		var result *PacketResult
 		var err error
 		if s.store != nil {
@@ -2456,6 +2457,12 @@ func (s *Server) handleObserverClockSkew(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, s.store.GetObserverCalibrations())
 }
 
+// regionParam returns the selected region codes in upper case, comma-separated,
+// or "" for the whole network (blank or "All").
+func regionParam(r *http.Request) string {
+	return strings.Join(normalizeRegionCodes(r.URL.Query().Get("region")), ",")
+}
+
 // areaParam returns the area query parameter when it names a configured area,
 // else "". An unknown key filters nothing (resolveAreaNodes returns nil), so
 // it gets the unfiltered answer, served from the recomputed snapshots, instead
@@ -2542,7 +2549,7 @@ func (s *Server) handleAnalyticsRelayAirtimeShare(w http.ResponseWriter, r *http
 }
 
 func (s *Server) handleAnalyticsTopology(w http.ResponseWriter, r *http.Request) {
-	region := r.URL.Query().Get("region")
+	region := regionParam(r)
 	area := s.areaParam(r)
 	window := ParseTimeWindow(r)
 	if s.store != nil {
@@ -2609,7 +2616,7 @@ func (s *Server) handleAnalyticsChannels(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAnalyticsDistance(w http.ResponseWriter, r *http.Request) {
-	region := r.URL.Query().Get("region")
+	region := regionParam(r)
 	area := s.areaParam(r)
 	if s.store != nil {
 		// A completed hot window remains usable if its later background fill
@@ -2673,7 +2680,7 @@ func (s *Server) handleAnalyticsSubpaths(w http.ResponseWriter, r *http.Request)
 			writeIndexLoading503(w)
 			return
 		}
-		region := r.URL.Query().Get("region")
+		region := regionParam(r)
 		minLen := queryInt(r, "minLen", 2)
 		if minLen < 2 {
 			minLen = 2
@@ -2704,7 +2711,7 @@ func (s *Server) handleAnalyticsSubpathsBulk(w http.ResponseWriter, r *http.Requ
 		writeIndexLoading503(w)
 		return
 	}
-	region := r.URL.Query().Get("region")
+	region := regionParam(r)
 	groupsParam := r.URL.Query().Get("groups")
 	if groupsParam == "" {
 		writeJSON(w, ErrorResp{Error: "groups parameter required (e.g. groups=2-2:50,3-3:30)"})
@@ -2788,7 +2795,7 @@ func (s *Server) handleAnalyticsSubpathDetail(w http.ResponseWriter, r *http.Req
 			writeIndexLoading503(w)
 			return
 		}
-		detail := s.store.GetSubpathDetail(rawHops, r.URL.Query().Get("region"), ParseTimeWindow(r))
+		detail := s.store.GetSubpathDetail(rawHops, regionParam(r), ParseTimeWindow(r))
 		// #2184: the raw hops are prefixes, so the check above only catches a
 		// full key. Check the nodes the store resolved them to instead.
 		if s.subpathFilterActive() {
@@ -3023,7 +3030,7 @@ func (s *Server) buildObserversDefaultResponse() (ObserverListResponse, error) {
 			LastPacketAt:    o.LastPacketAt,
 			PacketsLastHour: plh,
 			Lat:             lat, Lon: lon, NodeRole: nodeRole,
-			CanRelay: o.CanRelay,
+			CanRelay: o.CanRelay, Role: o.Role,
 		}
 		if ns, ok := neighborSummaries[o.ID]; ok {
 			at, count := ns.receivedAt, ns.count
@@ -3073,6 +3080,7 @@ func (s *Server) handleObserverDetail(w http.ResponseWriter, r *http.Request) {
 			LastPacketAt:    obs.LastPacketAt,
 			PacketsLastHour: plh,
 			CanRelay:        obs.CanRelay,
+			Role:            obs.Role,
 		}
 		if rep, err := s.db.GetObserverNeighborReport(obs.ID); err == nil && rep != nil {
 			// Names are already batch-loaded. Filter the displayed identities,

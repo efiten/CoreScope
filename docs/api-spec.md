@@ -649,7 +649,9 @@ Detailed health information for a single node.
   ],
   // Observers that saw traffic through this node without hearing it.
   // The stats below count that relayed traffic, so this keeps the two
-  // consistent. Most nodes have no observer in radio range at all.
+  // consistent. Most nodes have no observer in radio range at all. Like
+  // "observers" it comes from a background pass (every 5 minutes by default),
+  // and is 0 until the first pass has run.
   "relayObserverCount": number,
   "stats": {
     "totalTransmissions": number,
@@ -1193,7 +1195,7 @@ Paginated packet (transmission) list with filtering.
 | `offset`     | number | `0`     | Pagination offset                                  |
 | `type`       | string | —       | Filter by payload type (number or name)            |
 | `route`      | string | —       | Filter by route type                               |
-| `region`     | string | —       | Filter by region (IATA code substring)             |
+| `region`     | string | —       | Comma-separated IATA codes of the receiving observers; blank or `All` selects the whole network |
 | `observer`   | string | —       | Filter by observer ID                              |
 | `excludeTx`  | boolean | `false` | Set exactly `true` to exclude TX-only evidence for the selected observer(s) |
 | `hash`       | string | —       | Filter by packet hash                              |
@@ -1400,6 +1402,7 @@ List all observers with packet counts.
       "firmware":        string | null,
       "client_version":  string | null,
       "radio":           string | null,
+      "role":            string | null,      // firmware role from /status ("repeater", "room_server", "companion"), as sent; null when never reported
       "battery_mv":      number | null,      // millivolts
       "uptime_secs":     number | null,
       "noise_floor":     number | null,      // dBm; null also when the observer reported 0 (no calibrated reading)
@@ -1433,6 +1436,7 @@ Single observer detail.
   "firmware":        string | null,
   "client_version":  string | null,
   "radio":           string | null,
+  "role":            string | null,      // firmware role from /status, as in the list
   "battery_mv":      number | null,
   "uptime_secs":     number | null,
   "noise_floor":     number | null,      // null also when the observer reported 0 (no calibrated reading)
@@ -2357,7 +2361,7 @@ Network topology analytics.
 
 | Param    | Type   | Default | Description                         |
 |----------|--------|---------|-------------------------------------|
-| `region` | string | —       | Comma-separated IATA codes          |
+| `region` | string | —       | Comma-separated IATA codes; blank or `All` selects the whole network |
 | `area`   | string | —       | Area key — only hops that resolve to nodes inside the area are counted in repeater/pair frequency tables |
 
 ### Response `200`
@@ -2496,7 +2500,7 @@ does not resolve prefixes.
 
 | Param    | Type   | Default | Description                         |
 |----------|--------|---------|-------------------------------------|
-| `region` | string | none    | Comma-separated IATA codes; only observations from the region's observers feed the union, events none of them heard are skipped. Events are split before this filter. A region with no known observers is not filtered and returns network-wide data, as `/api/analytics/rf` does |
+| `region` | string | none    | Comma-separated IATA codes; only observations from the region's observers feed the union, events none of them heard are skipped. Events are split before this filter. A region without observers gives an empty result; blank or `All` selects the whole network |
 | `window` | string | none    | `1h`, `24h`, `3d`, `7d` or `30d` (relative to now) |
 | `from`, `to` | string (ISO) | none | Absolute window bounds, take precedence over `window` |
 | `bucket` | string | `1h`    | `5m`, `15m`, `1h`, `6h` or `1d`; other values fall back to `1h` |
@@ -2507,7 +2511,7 @@ does not resolve prefixes.
 {
   "bucket_seconds": number,
   "window":         string,          // window label, "" for all data
-  "region":         string,
+  "region":         string,          // the selected codes, upper case, "" for the whole network
   "summary": {
     "packets":             number,   // flood events that started in the window
     "avg_repeaters":       number,   // mean distinct repeaters per event
@@ -2580,7 +2584,7 @@ only when a packet with 3-byte prefixes in the same selection took it. Answers
 
 | Param    | Type   | Default | Description                         |
 |----------|--------|---------|-------------------------------------|
-| `region` | string | —       | Comma-separated IATA codes: the paths as these regions' own observers received them |
+| `region` | string | —       | Comma-separated IATA codes: the paths as these regions' own observers received them; blank or `All` selects the whole network |
 | `area`   | string | —       | Area key — restricts distance calculations to paths where the transmitter GPS falls in the area |
 
 ### Response `200`
@@ -2765,7 +2769,7 @@ Subpath frequency analysis.
 | `minLen` | number | `2`     | Minimum subpath length (≥2)            |
 | `maxLen` | number | `8`     | Maximum subpath length                 |
 | `limit`  | number | `100`   | Max results                            |
-| `region` | string | —       | Comma-separated IATA codes: the paths as these regions' own observers received them |
+| `region` | string | —       | Comma-separated IATA codes: the paths as these regions' own observers received them; blank or `All` selects the whole network |
 | `window` | string | —       | `1h`, `24h`, `3d`, `7d` or `30d`; or `from` / `to` (RFC 3339) |
 
 Counts flood paths of which every hop names one known relay. A path with an
@@ -3166,10 +3170,10 @@ Scope-based packet statistics over a time window. Requires ingestor `scope_name_
 
 ### Response `500` Internal Server Error
 
-`scope_name` column does not exist (ingestor has not run migrations yet):
+The query failed, for example because the ingestor has yet to add the `scope_name` column. The server logs the underlying error.
 
 ```json
-{ "error": "scope_name column not present — run ingestor to apply migrations" }
+{ "error": "internal error" }
 ```
 
 ---
