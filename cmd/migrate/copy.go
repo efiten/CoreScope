@@ -506,6 +506,14 @@ func (j *copyJob) intoPostgres(ctx context.Context, to dbRef) (err error) {
 		}
 	}()
 
+	indexes, err := dropIndexes(ctx, tx, plan)
+	if err != nil {
+		return err
+	}
+	foreignKeys, err := dropForeignKeys(ctx, tx, plan)
+	if err != nil {
+		return err
+	}
 	err = j.copyTables(ctx, plan, postgresBackend, func(t *table) error {
 		if bookkeepingTables[t.name] {
 			return j.upsertTable(ctx, tx, postgresBackend, t)
@@ -515,7 +523,13 @@ func (j *copyJob) intoPostgres(ctx context.Context, to dbRef) (err error) {
 	if err != nil {
 		return err
 	}
+	if err := j.createIndexes(ctx, tx, indexes); err != nil {
+		return err
+	}
 	j.repaired.log(j.lg, "repaired", "")
+	if err := j.addForeignKeys(ctx, tx, foreignKeys); err != nil {
+		return err
+	}
 	if err := resetIdentities(ctx, tx, plan); err != nil {
 		return err
 	}
@@ -567,6 +581,120 @@ func commitRefused(err error) bool {
 		return true
 	}
 	return errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err)
+}
+
+// tableIndex is an index dropped for the copy.
+type tableIndex struct {
+	table *table
+	def   string
+}
+
+// dropIndexes drops the indexes of the planned tables that do not back a
+// constraint and returns their definitions. Building an index from the full
+// table is cheaper than updating it for every copied row. The drop is part of
+// the copy's transaction, so a failed copy leaves the indexes as they were.
+func dropIndexes(ctx context.Context, tx *sql.Tx, plan []*table) ([]tableIndex, error) {
+	var indexes []tableIndex
+	var drops []string
+	for _, t := range plan {
+		rows, err := tx.QueryContext(ctx, `SELECT pg_get_indexdef(i.indexrelid), i.indexrelid::regclass::text
+			FROM pg_index i
+			WHERE i.indrelid = CAST($1 AS regclass)
+			  AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid)
+			ORDER BY i.indexrelid`, dbx.QuoteIdent(t.name))
+		if err != nil {
+			return nil, fmt.Errorf("list the indexes of %s: %w", t.name, err)
+		}
+		for rows.Next() {
+			var def, name string
+			if err := rows.Scan(&def, &name); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("list the indexes of %s: %w", t.name, err)
+			}
+			indexes = append(indexes, tableIndex{t, def})
+			drops = append(drops, name)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("list the indexes of %s: %w", t.name, err)
+		}
+	}
+	for _, name := range drops { // already quoted by regclass
+		if _, err := tx.ExecContext(ctx, `DROP INDEX `+name); err != nil {
+			return nil, fmt.Errorf("drop index %s for the copy: %w", name, err)
+		}
+	}
+	return indexes, nil
+}
+
+// createIndexes builds the indexes dropIndexes returned. A duplicate key in a
+// unique index that does not back a constraint shows here, not in the COPY.
+func (j *copyJob) createIndexes(ctx context.Context, tx *sql.Tx, indexes []tableIndex) error {
+	start := time.Now()
+	for _, ix := range indexes {
+		if _, err := tx.ExecContext(ctx, ix.def); err != nil {
+			return j.repairCollision(ix.table, j.withKey(fmt.Errorf("%s: %w", ix.def, err)))
+		}
+	}
+	j.lg.Printf("built %d indexes in %s", len(indexes), time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// withKey adds the detail of a Postgres error, which names the key that is
+// duplicated or has no parent row. The error message itself does not. For the
+// accounts database it is left out: such a key can be an email address.
+func (j *copyJob) withKey(err error) error {
+	var pgErr *pgconn.PgError
+	if j.users || !errors.As(err, &pgErr) || pgErr.Detail == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, pgErr.Detail)
+}
+
+// dropForeignKeys drops the foreign keys of the planned tables and returns the
+// statements that add them back. With a foreign key in place every copied row
+// looks up and locks its parent row; adding the key afterwards checks all rows
+// in one join.
+func dropForeignKeys(ctx context.Context, tx *sql.Tx, plan []*table) ([]string, error) {
+	var adds, drops []string
+	for _, t := range plan {
+		rows, err := tx.QueryContext(ctx, `SELECT quote_ident(conname), pg_get_constraintdef(oid) FROM pg_constraint
+			WHERE conrelid = CAST($1 AS regclass) AND contype = 'f' ORDER BY conname`, dbx.QuoteIdent(t.name))
+		if err != nil {
+			return nil, fmt.Errorf("list the foreign keys of %s: %w", t.name, err)
+		}
+		for rows.Next() {
+			var name, def string
+			if err := rows.Scan(&name, &def); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("list the foreign keys of %s: %w", t.name, err)
+			}
+			alter := `ALTER TABLE ` + dbx.QuoteIdent(t.name)
+			drops = append(drops, alter+` DROP CONSTRAINT `+name)
+			adds = append(adds, alter+` ADD CONSTRAINT `+name+` `+def)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("list the foreign keys of %s: %w", t.name, err)
+		}
+	}
+	for _, stmt := range drops {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return nil, fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return adds, nil
+}
+
+// addForeignKeys runs the statements dropForeignKeys returned. A copied row
+// without its parent row fails the copy here.
+func (j *copyJob) addForeignKeys(ctx context.Context, tx *sql.Tx, adds []string) error {
+	start := time.Now()
+	for _, stmt := range adds {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return j.withKey(fmt.Errorf("%s: %w", stmt, err))
+		}
+	}
+	j.lg.Printf("checked %d foreign keys in %s", len(adds), time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 // refuseForeignSchema refuses a target schema that already holds tables,

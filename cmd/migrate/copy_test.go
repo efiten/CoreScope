@@ -1096,3 +1096,91 @@ func TestCopyToPostgresGrantsControlTables(t *testing.T) {
 		t.Fatalf("control grants after copy: %v (%s); want exact", state, detail)
 	}
 }
+
+// A copy into Postgres ends with the indexes and foreign keys the schema had,
+// also when it fails.
+func TestCopyToPostgresKeepsIndexesAndForeignKeys(t *testing.T) {
+	db, target := pgTarget(t)
+	if err := pgschema.Apply(t.Context(), db, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	indexes := func() string {
+		t.Helper()
+		var s string
+		if err := db.QueryRow(`SELECT string_agg(def, E'\n' ORDER BY def) FROM (
+				SELECT indexdef AS def FROM pg_indexes WHERE schemaname = current_schema()
+				UNION ALL SELECT conrelid::regclass || ' ' || conname || ' ' || pg_get_constraintdef(oid) || ' ' || convalidated
+				FROM pg_constraint WHERE contype = 'f' AND connamespace = current_schema()::regnamespace) d`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(s, "FOREIGN KEY") {
+			t.Fatal("no foreign key in the schema")
+		}
+		return s
+	}
+	want := indexes()
+
+	src := filepath.Join(t.TempDir(), "src.db")
+	newSource(t, src, srcMigrations())
+	sdb := openWriter(t, src)
+	mustExec(t, sdb, `UPDATE transmissions SET hash = 'nul' || char(0) WHERE id = 2`)
+	if code, out := run(t, "copy", "-from", "sqlite:"+src, "-to", target); code == 0 {
+		t.Fatalf("a NUL in text was accepted:\n%s", out)
+	}
+	if got := indexes(); got != want {
+		t.Fatalf("indexes after a failed copy:\n%s\nwant\n%s", got, want)
+	}
+
+	mustExec(t, sdb, `UPDATE transmissions SET hash = 'fixed' WHERE id = 2`)
+
+	var obs, parent int64
+	if err := sdb.QueryRow(`SELECT id, transmission_id FROM observations ORDER BY id LIMIT 1`).Scan(&obs, &parent); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, sdb, `PRAGMA foreign_keys = OFF`)
+	mustExec(t, sdb, `UPDATE observations SET transmission_id = 999999 WHERE id = ?`, obs)
+	if code, out := run(t, "copy", "-from", "sqlite:"+src, "-to", target); code == 0 ||
+		!strings.Contains(out, "observations_transmission_id_fkey") || !strings.Contains(out, "Key (transmission_id)=(999999) is not present") {
+		t.Fatalf("an observation without its transmission: exit %d\n%s", code, out)
+	}
+	if got := indexes(); got != want {
+		t.Fatalf("indexes and keys after a copy with a missing parent:\n%s\nwant\n%s", got, want)
+	}
+	mustExec(t, sdb, `UPDATE observations SET transmission_id = ? WHERE id = ?`, parent, obs)
+
+	// A unique index that does not back a constraint refuses a duplicate only
+	// when it is built again. With -repair-text the values can be equal just
+	// because of the repair.
+	mustExec(t, db, `CREATE UNIQUE INDEX idx_test_raw_hex ON transmissions(raw_hex)`)
+	withUnique := indexes()
+	var raw1, raw2 string
+	if err := sdb.QueryRow(`SELECT (SELECT raw_hex FROM transmissions WHERE id = 1), (SELECT raw_hex FROM transmissions WHERE id = 2)`).Scan(&raw1, &raw2); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		first, second string
+		args, want    []string
+	}{
+		{"same", "same", nil, []string{"idx_test_raw_hex", "Key (raw_hex)=(same) is duplicated"}},
+		{"same\xff", "same\xfe", []string{"-repair-text"}, []string{"idx_test_raw_hex", "is duplicated",
+			"-repair-text repaired 2 values in table transmissions", "which the unique constraint idx_test_raw_hex refuses"}},
+	} {
+		mustExec(t, sdb, `UPDATE transmissions SET raw_hex = ? WHERE id = 1`, c.first)
+		mustExec(t, sdb, `UPDATE transmissions SET raw_hex = ? WHERE id = 2`, c.second)
+		code, out := run(t, append(append([]string{"copy"}, c.args...), "-from", "sqlite:"+src, "-to", target)...)
+		wantFail(t, code, out, append(c.want, "(SQLSTATE 23505)", "rolled back")...)
+		if got := indexes(); got != withUnique {
+			t.Fatalf("indexes after a duplicate key:\n%s\nwant\n%s", got, withUnique)
+		}
+	}
+	mustExec(t, sdb, `UPDATE transmissions SET raw_hex = ? WHERE id = 1`, raw1)
+	mustExec(t, sdb, `UPDATE transmissions SET raw_hex = ? WHERE id = 2`, raw2)
+	mustExec(t, db, `DROP INDEX idx_test_raw_hex`)
+
+	if code, out := run(t, "copy", "-from", "sqlite:"+src, "-to", target); code != 0 {
+		t.Fatalf("copy failed:\n%s", out)
+	}
+	if got := indexes(); got != want {
+		t.Fatalf("indexes after the copy:\n%s\nwant\n%s", got, want)
+	}
+}

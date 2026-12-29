@@ -582,6 +582,10 @@ database and verifies the result. It never deletes or overwrites anything.
      column only gets a warning.
    - Into PostgreSQL the copy is one transaction, verified before `COMMIT`. A failure leaves
      the target empty; rerun it.
+   - Foreign keys, and indexes that do not back a constraint, are dropped and added back after
+     the rows are in, inside the same transaction. The index builds need temporary disk space of
+     about the size of the largest index. The tables are locked until `COMMIT`: nothing may read
+     the target during the copy.
    - Primary keys are preserved and sequences are set afterwards.
    - The `observation_hops` tables (the SQLite-only hop index) are skipped.
    - A value PostgreSQL cannot store fails the copy. That is text that is not valid UTF-8 or
