@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
 	"strings"
 
@@ -128,29 +129,8 @@ func (s *Server) lookupPrefixes(keys []string, withNodes bool) map[string]prefix
 			end = len(keys)
 		}
 		batch := keys[i:end]
-		parts := make([]string, 0, len(batch)*2)
-		args := make([]interface{}, 0, len(batch)*4)
-		for _, k := range batch {
-			// Parameterized: the prefix flows in as bound args, never
-			// interpolated. The per-prefix LIMIT 2 lives in a subquery because a
-			// bare LIMIT on a UNION ALL term is a SQLite syntax error.
-			lk := strings.ToLower(k)
-			if withNodes {
-				parts = append(parts, "SELECT * FROM (SELECT CAST(? AS TEXT) AS pfx, public_key AS pk, COALESCE(name,'') AS nm, 0 AS src FROM nodes WHERE public_key LIKE ? LIMIT 2)")
-				args = append(args, k, lk+"%")
-			}
-			if withClient {
-				// A range, not LIKE: LIKE on a case-sensitive column cannot use
-				// idx_cnn_target and scans it per key. target is lowercase hex
-				// (the ingestor lowercases it), and "g" sorts after "f", so
-				// [k, k+"g") is exactly the keys starting with k.
-				parts = append(parts, s.db.sqlFor(
-					"SELECT pfx, pk, nm, src FROM (SELECT CAST(? AS TEXT) AS pfx, target AS pk, name AS nm, 1 AS src, MAX(observed_at) FROM client_node_names c WHERE target >= ? AND target < ? AND "+heard+" GROUP BY target LIMIT 2)",
-					"SELECT * FROM (SELECT DISTINCT ON (target) CAST(? AS TEXT) AS pfx, target AS pk, name AS nm, 1 AS src FROM client_node_names c WHERE target >= ? AND target < ? AND "+heard+" ORDER BY target, observed_at DESC, id ASC LIMIT 2)"))
-				args = append(args, k, lk, lk+"g")
-			}
-		}
-		rows, err := s.db.conn.Query(strings.Join(parts, " UNION ALL "), args...)
+		query, args := s.db.lookupPrefixesSQL(batch, withNodes, heard)
+		rows, err := s.db.conn.Query(query, args...)
 		if err != nil {
 			// Don't fail the request, but don't fail silently either: a swallowed
 			// error here presents as "every name is ambiguous" with no signal.
@@ -207,6 +187,58 @@ func (s *Server) lookupPrefixes(keys []string, withNodes bool) map[string]prefix
 		}
 	}
 	return res
+}
+
+// lookupPrefixesSQL returns the statement of one lookupPrefixes chunk: rows of
+// (prefix, pubkey, name, source), source 0 for nodes and 1 for
+// client_node_names. heard is the clientNameHeard condition, "" to leave
+// client_node_names out.
+//
+// SQLite gets a UNION ALL term per prefix and source. Postgres plans every term
+// on its own, which takes longer than running them, and keeps one statement per
+// number of prefixes; it gets the prefixes as one JSON parameter instead.
+func (db *DB) lookupPrefixesSQL(keys []string, withNodes bool, heard string) (string, []interface{}) {
+	withClient := heard != ""
+	if db.pg {
+		var parts []string
+		// A range, not LIKE, for both sources: the prefix is a column here, and
+		// only a constant pattern becomes an index range.
+		if withNodes {
+			parts = append(parts, `SELECT k.pfx, m.pk, m.nm, 0 AS src FROM keys k CROSS JOIN LATERAL (
+				SELECT public_key AS pk, COALESCE(name,'') AS nm FROM nodes
+				WHERE public_key >= lower(k.pfx) AND public_key < lower(k.pfx) || 'g' LIMIT 2) m`)
+		}
+		if withClient {
+			parts = append(parts, `SELECT k.pfx, m.pk, m.nm, 1 AS src FROM keys k CROSS JOIN LATERAL (
+				SELECT DISTINCT ON (target) target AS pk, name AS nm FROM client_node_names c
+				WHERE target >= lower(k.pfx) AND target < lower(k.pfx) || 'g' AND `+heard+`
+				ORDER BY target, observed_at DESC, id ASC LIMIT 2) m`)
+		}
+		list, _ := json.Marshal(keys) // strings always marshal
+		return `WITH keys AS (SELECT value COLLATE "C" AS pfx FROM jsonb_array_elements_text(CAST(? AS jsonb)) AS j(value))
+			` + strings.Join(parts, " UNION ALL "), []interface{}{string(list)}
+	}
+	parts := make([]string, 0, len(keys)*2)
+	args := make([]interface{}, 0, len(keys)*4)
+	for _, k := range keys {
+		// Parameterized: the prefix flows in as bound args, never
+		// interpolated. The per-prefix LIMIT 2 lives in a subquery because a
+		// bare LIMIT on a UNION ALL term is a SQLite syntax error.
+		lk := strings.ToLower(k)
+		if withNodes {
+			parts = append(parts, "SELECT * FROM (SELECT CAST(? AS TEXT) AS pfx, public_key AS pk, COALESCE(name,'') AS nm, 0 AS src FROM nodes WHERE public_key LIKE ? LIMIT 2)")
+			args = append(args, k, lk+"%")
+		}
+		if withClient {
+			// A range, not LIKE: LIKE on a case-sensitive column cannot use
+			// idx_cnn_target and scans it per key. target is lowercase hex
+			// (the ingestor lowercases it), and "g" sorts after "f", so
+			// [k, k+"g") is exactly the keys starting with k.
+			parts = append(parts, "SELECT pfx, pk, nm, src FROM (SELECT CAST(? AS TEXT) AS pfx, target AS pk, name AS nm, 1 AS src, MAX(observed_at) FROM client_node_names c WHERE target >= ? AND target < ? AND "+heard+" GROUP BY target LIMIT 2)")
+			args = append(args, k, lk, lk+"g")
+		}
+	}
+	return strings.Join(parts, " UNION ALL "), args
 }
 
 // heardKeyHits resolves the keys of client_receptions (lowercase) to the node
