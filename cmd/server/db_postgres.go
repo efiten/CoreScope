@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log"
@@ -102,6 +103,34 @@ func pgServerParams(statementTimeoutSec int) []pgParam {
 	}
 }
 
+// withoutJIT replaces conn, just opened with dsn, by a handle whose sessions
+// do not use JIT. The planner chooses JIT by its cost estimate, which does not
+// count the compile time. With 15M observations 8 of the 44 slowest pages were
+// faster without it (coverage of 7 days 0.8 against 1.5 s), none slower.
+//
+// Not one of pgServerParams: those are startup parameters, and a pooler such
+// as PgBouncer refuses a connection with one it does not know.
+func withoutJIT(conn *sql.DB, dsn string) (*sql.DB, error) {
+	defer conn.Close()
+	c, err := conn.Driver().(driver.DriverContext).OpenConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(noJITConnector{c}), nil
+}
+
+type noJITConnector struct{ driver.Connector }
+
+func (c noJITConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// JIT only costs time, so a session that cannot turn it off is used as it is.
+	conn.(driver.ExecerContext).ExecContext(ctx, "SET jit = off", nil) //nolint:errcheck
+	return conn, nil
+}
+
 // OpenPostgresDB opens the analyzer database on Postgres, read-only, with the
 // default statement timeout (dbconfig.DefaultStatementTimeoutSec).
 func OpenPostgresDB(dsn string) (*DB, error) {
@@ -159,6 +188,9 @@ func OpenPostgresDBWithStatementTimeout(dsn string, statementTimeoutSec int) (*D
 
 	conn, err := sql.Open(dbx.PostgresDriverName, roDSN)
 	if err != nil {
+		return nil, scrub(err)
+	}
+	if conn, err = withoutJIT(conn, roDSN); err != nil {
 		return nil, scrub(err)
 	}
 	conn.SetMaxOpenConns(pgMaxConns)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -227,6 +228,50 @@ func pgSchemaSeed(t *testing.T) *sql.DB {
 var pgReadOnlyGrants = []string{
 	`GRANT USAGE ON SCHEMA {schema} TO {role}`,
 	`GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}`,
+}
+
+// Every session of the main pool has JIT off, whatever the role or the DSN
+// says, without a startup parameter that a pooler could refuse.
+func TestOpenPostgresDBTurnsJITOff(t *testing.T) {
+	seed := pgSchemaSeed(t)
+	_, _, dsn := pgTestRole(t, seed, append([]string{`ALTER ROLE {role} SET jit = on`}, pgReadOnlyGrants...)...)
+	for _, dsn := range []string{dsn, dsn + "&options=-c%20jit%3Don"} {
+		d, err := OpenPostgresDB(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { d.Close() })
+		for i := 0; i < 3; i++ { // held, so each is another session
+			c, err := d.conn.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			var jit string
+			if err := c.QueryRowContext(context.Background(), `SHOW jit`).Scan(&jit); err != nil || jit != "off" {
+				t.Fatalf("session %d: jit = %q (%v), want off", i, jit, err)
+			}
+		}
+	}
+	for _, p := range testPGParams {
+		if p.name == "jit" {
+			t.Error("jit is a startup parameter")
+		}
+	}
+}
+
+type noExecConnector struct{ driver.Connector }
+type noExecConn struct{ driver.Conn }
+
+func (noExecConnector) Connect(context.Context) (driver.Conn, error) { return noExecConn{}, nil }
+func (noExecConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return nil, errors.New("refused")
+}
+
+func TestNoJITConnectorUsesASessionThatRefusesIt(t *testing.T) {
+	if c, err := (noJITConnector{noExecConnector{}}).Connect(context.Background()); err != nil || c != (noExecConn{}) {
+		t.Fatalf("got %v, %v", c, err)
+	}
 }
 
 func TestOpenPostgresDBReadOnlyRole(t *testing.T) {
