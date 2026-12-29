@@ -3492,39 +3492,32 @@ type MetricsSummaryRow struct {
 }
 
 // GetMetricsSummary returns a fleet summary of observer metrics within a time window.
-// Uses a CTE with ROW_NUMBER to get latest values in a single pass (no correlated subqueries).
-// Every non-aggregate column is in the GROUP BY, as Postgres requires; each is
-// single-valued per observer (observers.id is unique, ranked has one rn = 1
-// row per observer), so the groups are exactly SQLite's GROUP BY observer_id.
+// One scan aggregates per observer; only those rows are joined, to the observer
+// and, through the primary key, to its newest sample.
 // Also returns sparkline data (noise_floor time series) per observer, and the
 // TX/RX airtime share over the hour before now.
 func (db *DB) GetMetricsSummary(since string, now time.Time) ([]MetricsSummaryRow, error) {
 	query := `
-		WITH ranked AS (
-			SELECT observer_id, NULLIF(noise_floor, 0) AS noise_floor, battery_mv,
-				ROW_NUMBER() OVER (PARTITION BY observer_id ORDER BY timestamp DESC) as rn
+		SELECT m.observer_id, o.name, COALESCE(o.iata, '') as iata,
+			NULLIF(r.noise_floor, 0) as current_nf,
+			m.avg_nf, m.max_nf,
+			r.battery_mv as current_batt,
+			m.sample_count
+		FROM (
+			SELECT observer_id,
+				AVG(NULLIF(noise_floor, 0)) as avg_nf,
+				MAX(NULLIF(noise_floor, 0)) as max_nf,
+				COUNT(*) as sample_count,
+				MAX(timestamp) as newest
 			FROM observer_metrics
 			WHERE timestamp >= ?
-		)
-		SELECT m.observer_id, o.name, COALESCE(o.iata, '') as iata,
-			r.noise_floor as current_nf,
-			AVG(NULLIF(m.noise_floor, 0)) as avg_nf,
-			MAX(NULLIF(m.noise_floor, 0)) as max_nf,
-			r.battery_mv as current_batt,
-			COUNT(*) as sample_count
-		FROM observer_metrics m
+			GROUP BY observer_id
+		) m
 		LEFT JOIN observers o ON o.id = m.observer_id
-		LEFT JOIN ranked r ON r.observer_id = m.observer_id AND r.rn = 1
-		WHERE m.timestamp >= ?
-		GROUP BY ` + db.sqlFor(
-		// SQLite takes the joined columns as bare columns of the group;
-		// listing them costs a temp B-tree for the GROUP BY (+40% over 7 days
-		// on 200K samples). Postgres requires them listed.
-		"m.observer_id",
-		"m.observer_id, o.name, o.iata, r.noise_floor, r.battery_mv") + `
-		ORDER BY max_nf DESC NULLS LAST, m.observer_id
+		LEFT JOIN observer_metrics r ON r.observer_id = m.observer_id AND r.timestamp = m.newest
+		ORDER BY m.max_nf DESC NULLS LAST, m.observer_id
 	`
-	rows, err := db.conn.Query(query, since, since)
+	rows, err := db.conn.Query(query, since)
 	if err != nil {
 		return nil, err
 	}
@@ -3544,8 +3537,11 @@ func (db *DB) GetMetricsSummary(since string, now time.Time) ([]MetricsSummaryRo
 
 	// Fetch sparkline data (noise_floor series) for all observers in one query
 	if len(result) > 0 {
+		// Only the order within an observer matters. Postgres reads the rows in
+		// time order, the order they are stored in; by observer it fetches
+		// nearly every row from a different page than the one before.
 		sparkQuery := `SELECT observer_id, NULLIF(noise_floor, 0) FROM observer_metrics
-			WHERE timestamp >= ? ORDER BY observer_id, timestamp ASC`
+			WHERE timestamp >= ? ORDER BY ` + db.sqlFor("observer_id, timestamp", "timestamp")
 		sparkRows, err := db.conn.Query(sparkQuery, since)
 		if err != nil {
 			return nil, err
