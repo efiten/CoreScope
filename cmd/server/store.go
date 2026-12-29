@@ -1196,6 +1196,13 @@ func accumulateDedup(byTx map[int][]string, seenByTx map[int]map[string]bool, tx
 }
 
 func (s *PacketStore) loadChunk(from, to time.Time) error {
+	return s.loadChunkFromID(from, to, 0)
+}
+
+// loadChunkFromID is loadChunk with a lower bound of the ids in the window.
+// last_seen has no index, so without the bound every chunk reads all of
+// transmissions.
+func (s *PacketStore) loadChunkFromID(from, to time.Time, minID int64) error {
 	fromStr := from.UTC().Format(time.RFC3339)
 	toStr := to.UTC().Format(time.RFC3339)
 	fromUnix := from.UTC().Unix()
@@ -1220,8 +1227,8 @@ func (s *PacketStore) loadChunk(from, to time.Time) error {
 	var filterClause string
 	var qArgs []interface{}
 	if s.db.hasLastSeen {
-		filterClause = "\n\t\t\tWHERE t.last_seen >= ? AND t.last_seen < ?"
-		qArgs = []interface{}{fromUnix, toUnix}
+		filterClause = "\n\t\t\tWHERE t.last_seen >= ? AND t.last_seen < ? AND t.id >= ?"
+		qArgs = []interface{}{fromUnix, toUnix, minID}
 	} else {
 		filterClause = "\n\t\t\tWHERE t.first_seen >= ? AND t.first_seen < ?"
 		qArgs = []interface{}{fromStr, toStr}
@@ -1587,16 +1594,17 @@ func (s *PacketStore) loadBackgroundChunks() {
 	retentionFloor := target.Unix()
 	retentionFloorStr := target.Format(time.RFC3339)
 	var totalInDB int64
+	var minID sql.NullInt64 // NULL without rows in the window
 	var countQuery string
 	var countArg interface{}
 	if s.db.hasLastSeen {
-		countQuery = `SELECT COUNT(*) FROM transmissions WHERE last_seen >= ?`
+		countQuery = `SELECT COUNT(*), MIN(id) FROM transmissions WHERE last_seen >= ?`
 		countArg = retentionFloor
 	} else {
-		countQuery = `SELECT COUNT(*) FROM transmissions WHERE first_seen >= ?`
+		countQuery = `SELECT COUNT(*), MIN(id) FROM transmissions WHERE first_seen >= ?`
 		countArg = retentionFloorStr
 	}
-	if err := s.db.conn.QueryRow(countQuery, countArg).Scan(&totalInDB); err != nil {
+	if err := s.db.conn.QueryRow(countQuery, countArg).Scan(&totalInDB, &minID); err != nil {
 		totalInDB = -1
 	}
 
@@ -1634,7 +1642,7 @@ func (s *PacketStore) loadBackgroundChunks() {
 		}
 
 		chunkStartStr := chunkStart.Format(time.RFC3339)
-		if err := s.loadChunk(chunkStart, chunkEnd); err != nil {
+		if err := s.loadChunkFromID(chunkStart, chunkEnd, minID.Int64); err != nil {
 			chunkErrors++
 			log.Printf("[store] background chunk [%s, %s) error: %v — advancing past it",
 				chunkStartStr, chunkEnd.Format(time.RFC3339), err)

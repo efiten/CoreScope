@@ -346,13 +346,20 @@ func (s *PacketStore) LoadChunked(chunkSize int) error {
 	// loop will actually walk. Use a `t2` alias to share the WHERE
 	// builder above. If the count fails (e.g. empty DB, locked WAL),
 	// fall through with -1 — it's only used for the post-load log line.
+	//
+	// The same scan yields the oldest matching id. last_seen has no index, so
+	// without that lower bound the first chunk and the memory-cap window would
+	// each read the whole table from its oldest row on.
 	totalInDB := -1
-	countSQL := "SELECT COUNT(*) FROM transmissions t2"
+	var oldestID sql.NullInt64
+	countSQL := "SELECT COUNT(*), MIN(t2.id) FROM transmissions t2"
 	if len(loadConditions) > 0 {
 		countSQL += " WHERE " + strings.Join(loadConditions, " AND ")
 	}
-	if err := s.db.conn.QueryRow(countSQL).Scan(&totalInDB); err != nil {
+	if err := s.db.conn.QueryRow(countSQL).Scan(&totalInDB, &oldestID); err != nil {
 		totalInDB = -1
+	} else if oldestID.Valid && len(loadConditions) > 0 {
+		loadConditions = append(loadConditions, fmt.Sprintf("t2.id >= %d", oldestID.Int64))
 	}
 
 	// Memory cap honoured by clamping the maximum cursor walk.

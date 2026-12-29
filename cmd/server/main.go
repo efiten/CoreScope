@@ -244,12 +244,23 @@ func main() {
 		log.Fatalf("[db] table 'transmissions' not found — is this a CoreScope database?")
 	}
 
-	stats, err := database.GetStats()
-	if err != nil {
-		log.Printf("[db] warning: could not read stats: %v", err)
+	// Only a log line: an exact count of either packet table reads a whole
+	// index, and nothing is served before this. Postgres has row estimates for
+	// all four tables; SQLite counts the two small ones.
+	if database.pg {
+		if stats, err := database.queryPostgresDBStats(); err != nil {
+			log.Printf("[db] warning: could not read stats: %v", err)
+		} else {
+			log.Printf("[db] estimated rows: transmissions=%d observations=%d nodes=%d observers=%d",
+				stats.Rows.Transmissions, stats.Rows.Observations, stats.Rows.Nodes, stats.Rows.Observers)
+		}
 	} else {
-		log.Printf("[db] transmissions=%d observations=%d nodes=%d observers=%d",
-			stats.TotalTransmissions, stats.TotalObservations, stats.TotalNodes, stats.TotalObservers)
+		var nodes, observers int
+		if err := database.conn.QueryRow("SELECT (SELECT COUNT(*) FROM nodes), (SELECT COUNT(*) FROM observers)").Scan(&nodes, &observers); err != nil {
+			log.Printf("[db] warning: could not read stats: %v", err)
+		} else {
+			log.Printf("[db] nodes=%d observers=%d", nodes, observers)
+		}
 	}
 
 	// auto_vacuum is checked + migrated by the ingestor (#1283). The
