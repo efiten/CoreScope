@@ -443,8 +443,10 @@ func (db *DB) sqlEpochISO(col string) string {
 func pgTextTimestamp(col string) string {
 	const date = `^[0-9]{4}-[0-9]{2}-[0-9]{2}`
 	const clock = `[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?`
-	return `(CASE WHEN ` + col + ` ~ '` + date + `(` + clock + `)?$' THEN CAST(` + col + ` AS timestamp)` +
-		` WHEN ` + col + ` ~ '` + date + clock + `(Z|[+-][0-9]{2}:[0-9]{2})$' THEN CAST(` + col + ` AS timestamptz) AT TIME ZONE 'UTC' END)`
+	// The form with a zone first: it is what the ingestor writes, and each
+	// regex takes longer than the cast. No text matches both.
+	return `(CASE WHEN ` + col + ` ~ '` + date + clock + `(Z|[+-][0-9]{2}:[0-9]{2})$' THEN CAST(` + col + ` AS timestamptz) AT TIME ZONE 'UTC'` +
+		` WHEN ` + col + ` ~ '` + date + `(` + clock + `)?$' THEN CAST(` + col + ` AS timestamp) END)`
 }
 
 // timeBucket is a time-series bucket width for sqlTimeBucket.
