@@ -863,7 +863,8 @@ func (db *DB) QueryPackets(q PacketQuery) (*PacketResult, error) {
 	if len(where) == 0 {
 		db.stmtQueryRow(db.stmtCountTransmissions, "SELECT COUNT(*) FROM transmissions").Scan(&total)
 	} else {
-		countSQL := fmt.Sprintf("SELECT COUNT(*) FROM transmissions t %s", w)
+		countWhere, _ := db.transmissionCountWhere(q)
+		countSQL := "SELECT COUNT(*) FROM transmissions t WHERE " + strings.Join(countWhere, " AND ")
 		db.conn.QueryRow(countSQL, args...).Scan(&total)
 	}
 
@@ -874,8 +875,12 @@ func (db *DB) QueryPackets(q PacketQuery) (*PacketResult, error) {
 	// is what the packets page is showing. The `since=` filter still uses
 	// first_seen / observation timestamp, preserving "received-by-radio since X."
 	selectCols, observerJoin := db.transmissionBaseSQL()
-	querySQL := fmt.Sprintf("SELECT %s FROM transmissions t %s %s ORDER BY t.id %s LIMIT ? OFFSET ?",
-		selectCols, observerJoin, w, q.Order)
+	// The page of ids first, then its details: joined to every match, or to the
+	// rows OFFSET skips, the details cost more than the filter.
+	querySQL := fmt.Sprintf(`SELECT %s FROM (
+			SELECT t.id FROM transmissions t %s ORDER BY t.id %s LIMIT ? OFFSET ?
+		) AS page JOIN transmissions t ON t.id = page.id %s ORDER BY t.id %s`,
+		selectCols, w, q.Order, observerJoin, q.Order)
 
 	qArgs := make([]interface{}, len(args))
 	copy(qArgs, args)
@@ -904,6 +909,10 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 		q.Limit = 50
 	}
 
+	if since, err := time.Parse(time.RFC3339Nano, q.Since); err == nil && db.pg {
+		return db.queryGroupedPacketsSincePG(q, since.Unix())
+	}
+
 	where, args := db.buildTransmissionWhere(q)
 	w := ""
 	if len(where) > 0 {
@@ -915,7 +924,8 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 	if len(where) == 0 {
 		db.stmtQueryRow(db.stmtCountTransmissions, "SELECT COUNT(*) FROM transmissions").Scan(&total)
 	} else {
-		db.conn.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM transmissions t %s", w), args...).Scan(&total)
+		countWhere, _ := db.transmissionCountWhere(q)
+		db.conn.QueryRow("SELECT COUNT(*) FROM transmissions t WHERE "+strings.Join(countWhere, " AND "), args...).Scan(&total)
 	}
 
 	querySQL := db.groupedPacketSelectSQL(w)
@@ -928,8 +938,63 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	packets, _, err := db.scanGroupedPackets(rows, false)
+	if err != nil {
+		return nil, err
+	}
+	return &PacketResult{Packets: packets, Total: total}, nil
+}
+
+// queryGroupedPacketsSincePG is QueryGroupedPackets for a since given as an
+// instant, on Postgres. One pass over the receptions in the window gives which
+// transmissions qualify, how many there are and the newest reception of each:
+// the window has no upper end, so its newest reception is the overall one.
+func (db *DB) queryGroupedPacketsSincePG(q PacketQuery, since int64) (*PacketResult, error) {
+	q.Since = ""
+	q.Offset = min(q.Offset, maxPageOffset)
+	where, whereArgs := db.buildTransmissionWhere(q)
+	w := ""
+	if len(where) > 0 {
+		w = "WHERE " + strings.Join(where, " AND ")
+	}
+	matches := `FROM transmissions t JOIN (
+			SELECT transmission_id, MAX(timestamp) FILTER (WHERE timestamp < ` + pgMaxISOEpoch + `) AS newest
+			FROM observations WHERE timestamp >= ? GROUP BY transmission_id
+		) heard ON heard.transmission_id = t.id ` + w
+	args := append([]interface{}{since}, whereArgs...)
+
+	// The page orders by the text of latest. Among rows with a newest epoch
+	// that is the order of the epochs, so only the leading ones are formatted;
+	// the others (no reception in the window has a valid epoch) all are.
+	page := `WITH matched AS MATERIALIZED (SELECT t.id, heard.newest ` + matches + `)
+		SELECT id, latest, (SELECT COUNT(*) FROM matched) AS total FROM (
+			(SELECT id, ` + db.sqlEpochISO("newest") + ` AS latest FROM matched
+			 WHERE newest IS NOT NULL ORDER BY newest DESC, id ASC LIMIT ?)
+			UNION ALL
+			SELECT t.id, ` + db.groupedLatestSQL() + ` FROM matched JOIN transmissions t ON t.id = matched.id
+			WHERE matched.newest IS NULL
+		) AS firsts ORDER BY latest DESC, id ASC LIMIT ? OFFSET ?`
+	pageArgs := append(append([]interface{}{}, args...), q.Offset+q.Limit, q.Limit, q.Offset)
+	rows, err := db.conn.Query(db.groupedPacketDetailsSQL(page, ", page.total"), pageArgs...)
+	if err != nil {
+		return nil, err
+	}
+	packets, total, err := db.scanGroupedPackets(rows, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(packets) == 0 && q.Offset > 0 { // past the end: no row carried the total
+		db.conn.QueryRow("SELECT COUNT(*) "+matches, args...).Scan(&total)
+	}
+	return &PacketResult{Packets: packets, Total: total}, nil
+}
+
+// scanGroupedPackets reads and closes the rows of groupedPacketDetailsSQL.
+// withTotal: each row ends with the total number of matches.
+func (db *DB) scanGroupedPackets(rows *sql.Rows, withTotal bool) ([]map[string]interface{}, int, error) {
 	defer rows.Close()
 
+	total := 0
 	locFuzz := db.locationFuzzer()
 	packets := make([]map[string]interface{}, 0)
 	for rows.Next() {
@@ -944,6 +1009,9 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 			&observerID, &observerName, &observerIATA, &snr, &rssi, &pathJSON, &distinctIatasCSV}
 		if db.hasScopeName {
 			scanArgs = append(scanArgs, &scopeName)
+		}
+		if withTotal {
+			scanArgs = append(scanArgs, &total)
 		}
 		if err := rows.Scan(scanArgs...); err != nil {
 			continue
@@ -972,46 +1040,60 @@ func (db *DB) QueryGroupedPackets(q PacketQuery) (*PacketResult, error) {
 		redactPacketMap(locFuzz, p) // location privacy (packet_redact.go)
 		packets = append(packets, p)
 	}
-
-	return &PacketResult{Packets: packets, Total: total}, nil
+	return packets, total, nil
 }
 
 func (db *DB) groupedPacketSelectSQL(where string) string {
-	observerKey := "observer_id"
-	observerID, observerName := "o.observer_id", "o.observer_name"
-	observerJoin := "obs.id = o.observer_id"
-	iataJoin := "obi.id = oi.observer_id"
-	latest := `COALESCE((SELECT MAX(oi.timestamp) FROM observations oi WHERE oi.transmission_id = t.id), t.first_seen)`
-	if db.isV3 {
-		observerKey = "observer_idx"
-		observerID, observerName = "obs.id", "obs.name"
-		observerJoin = "obs.idx = o.observer_idx"
-		iataJoin = "obi.idx = oi.observer_idx"
-		// The covering index can seek the newest numeric epoch. SQLite ranks
-		// text and BLOB values above numbers, so imported storage classes and
-		// unformattable epochs need the MAX of the normalized timestamps.
-		//
-		// Postgres stores a BIGINT, so the newest epoch is always numeric
-		// and formats to the newest text. strftime returns NULL past
-		// 9999-12-31, which SQLite's MAX then skips; the bound skips the same
-		// receptions (to_timestamp would render a five-digit year).
-		latest = db.sqlFor(`COALESCE(
+	// Filters decide which transmissions qualify. Rank their IDs before
+	// joining the representative observation and computing full-group details.
+	// ID order makes adjacent pages stable when several receptions tie.
+	return db.groupedPacketDetailsSQL(fmt.Sprintf(`SELECT t.id, %s AS latest FROM transmissions t %s
+		ORDER BY latest DESC, t.id ASC LIMIT ? OFFSET ?`, db.groupedLatestSQL(), where), "")
+}
+
+// pgMaxISOEpoch is 10000-01-01T00:00:00Z, the first epoch without a four-digit year.
+const pgMaxISOEpoch = "253402300800"
+
+// groupedLatestSQL is the time of the newest reception of transmission t, or
+// its first_seen without one.
+func (db *DB) groupedLatestSQL() string {
+	if !db.isV3 {
+		return `COALESCE((SELECT MAX(oi.timestamp) FROM observations oi WHERE oi.transmission_id = t.id), t.first_seen)`
+	}
+	// The covering index can seek the newest numeric epoch. SQLite ranks
+	// text and BLOB values above numbers, so imported storage classes and
+	// unformattable epochs need the MAX of the normalized timestamps.
+	//
+	// Postgres stores a BIGINT, so the newest epoch is always numeric
+	// and formats to the newest text. strftime returns NULL past
+	// 9999-12-31, which SQLite's MAX then skips; the bound skips the same
+	// receptions (to_timestamp would render a five-digit year).
+	return db.sqlFor(`COALESCE(
 			(SELECT CASE WHEN typeof(MAX(oi.timestamp)) IN ('integer','real')
 			             THEN strftime('%Y-%m-%dT%H:%M:%fZ', MAX(oi.timestamp), 'unixepoch') END
 			 FROM observations oi WHERE oi.transmission_id = t.id AND oi.timestamp >= 0),
 			(SELECT MAX(strftime('%Y-%m-%dT%H:%M:%fZ', oi.timestamp, 'unixepoch'))
 			 FROM observations oi WHERE oi.transmission_id = t.id), t.first_seen)`,
-			`COALESCE(
+		`COALESCE(
 			(SELECT `+db.sqlEpochISO("MAX(oi.timestamp)")+`
-			 FROM observations oi WHERE oi.transmission_id = t.id AND oi.timestamp < 253402300800),
+			 FROM observations oi WHERE oi.transmission_id = t.id AND oi.timestamp < `+pgMaxISOEpoch+`),
 			t.first_seen)`)
+}
+
+// groupedPacketDetailsSQL is the grouped history of the transmissions that page
+// selects as (id, latest); extraCols ends the select list.
+func (db *DB) groupedPacketDetailsSQL(page, extraCols string) string {
+	observerKey := "observer_id"
+	observerID, observerName := "o.observer_id", "o.observer_name"
+	observerJoin := "obs.id = o.observer_id"
+	iataJoin := "obi.id = oi.observer_id"
+	if db.isV3 {
+		observerKey = "observer_idx"
+		observerID, observerName = "obs.id", "obs.name"
+		observerJoin = "obs.idx = o.observer_idx"
+		iataJoin = "obi.idx = oi.observer_idx"
 	}
 	iataAgg := db.sqlFor(`GROUP_CONCAT(DISTINCT obi.iata)`, `string_agg(DISTINCT obi.iata, ',')`)
-	// Filters decide which transmissions qualify. Rank their IDs before
-	// joining the representative observation and computing full-group details.
-	// ID order makes adjacent pages stable when several receptions tie.
-	page := fmt.Sprintf(`SELECT t.id, %s AS latest FROM transmissions t %s
-		ORDER BY latest DESC, t.id ASC LIMIT ? OFFSET ?`, latest, where)
 	scopeNameCol := ""
 	if db.hasScopeName {
 		scopeNameCol = ", t.scope_name"
@@ -1022,7 +1104,7 @@ func (db *DB) groupedPacketSelectSQL(where string) string {
 		page.latest, %s AS observer_id, %s AS observer_name, COALESCE(obs.iata, '') AS observer_iata,
 		o.snr, o.rssi, o.path_json,
 		COALESCE((SELECT %s FROM observations oi JOIN observers obi ON %s
-			WHERE oi.transmission_id = t.id AND obi.iata IS NOT NULL AND obi.iata != ''), '') AS distinct_iatas%s
+			WHERE oi.transmission_id = t.id AND obi.iata IS NOT NULL AND obi.iata != ''), '') AS distinct_iatas%s%s
 		FROM (%s) AS page
 		JOIN transmissions t ON t.id = page.id
 		LEFT JOIN observations o ON o.id = (
@@ -1031,7 +1113,7 @@ func (db *DB) groupedPacketSelectSQL(where string) string {
 		)
 		LEFT JOIN observers obs ON %s
 		ORDER BY page.latest DESC, t.id ASC`,
-		observerKey, observerID, observerName, iataAgg, iataJoin, scopeNameCol, page, observerJoin)
+		observerKey, observerID, observerName, iataAgg, iataJoin, scopeNameCol, extraCols, page, observerJoin)
 }
 
 // parseDistinctIatasCSV turns GROUP_CONCAT / string_agg output ("SJC,SFO,OAK") into
@@ -1060,8 +1142,37 @@ func parseDistinctIatasCSV(v interface{}) []string {
 // buildTransmissionWhere builds WHERE clauses for transmission-centric queries.
 // Uses t. prefix for transmission columns and EXISTS subqueries for observation filters.
 func (db *DB) buildTransmissionWhere(q PacketQuery) ([]string, []interface{}) {
+	return db.transmissionWhere(q, db.sqlFor("DISTINCT ", ""))
+}
+
+// transmissionCountWhere is buildTransmissionWhere for a COUNT(*). A page stops
+// after its rows, so on Postgres it is cheapest to test each transmission
+// through the index. A count reads every match: unless a filter on the
+// transmission itself leaves few of them, the DISTINCT form, one ordered pass
+// over the window, is cheaper.
+func (db *DB) transmissionCountWhere(q PacketQuery) ([]string, []interface{}) {
+	distinct := "DISTINCT "
+	if db.pg && (q.Node != "" || q.Hash != "" || q.Channel != "" || q.Type != nil || q.Route != nil) {
+		distinct = ""
+	}
+	return db.transmissionWhere(q, distinct)
+}
+
+// observerIn matches oi.observer_idx with the observers that cond selects.
+// Postgres gets them as an array: as a join it can plan the filter from the
+// observer's side, which reads every reception that observer ever had.
+func (db *DB) observerIn(cond string) string {
+	return db.sqlFor(
+		"EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON obi.idx = oi.observer_idx WHERE oi.transmission_id = t.id AND obi."+cond,
+		"EXISTS (SELECT 1 FROM observations oi WHERE oi.transmission_id = t.id AND oi.observer_idx = ANY (ARRAY(SELECT idx FROM observers WHERE "+cond+"))")
+}
+
+func (db *DB) transmissionWhere(q PacketQuery, distinct string) ([]string, []interface{}) {
 	var where []string
 	var args []interface{}
+	heardWhen := func(op string) string {
+		return "t.id IN (SELECT " + distinct + "transmission_id FROM observations WHERE timestamp " + op + " ?)"
+	}
 
 	if q.Type != nil {
 		where = append(where, "t.payload_type = ?")
@@ -1081,7 +1192,7 @@ func (db *DB) buildTransmissionWhere(q PacketQuery) ([]string, []interface{}) {
 		// but which have observations inside the window) are still included.
 		// Non-RFC3339 falls back to t.first_seen string compare.
 		if ts, err := time.Parse(time.RFC3339Nano, q.Since); err == nil {
-			where = append(where, "t.id IN (SELECT DISTINCT transmission_id FROM observations WHERE timestamp >= ?)")
+			where = append(where, heardWhen(">="))
 			args = append(args, ts.Unix())
 		} else {
 			where = append(where, "t.first_seen > ?")
@@ -1090,7 +1201,7 @@ func (db *DB) buildTransmissionWhere(q PacketQuery) ([]string, []interface{}) {
 	}
 	if q.Until != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, q.Until); err == nil {
-			where = append(where, "t.id IN (SELECT DISTINCT transmission_id FROM observations WHERE timestamp <= ?)")
+			where = append(where, heardWhen("<="))
 			args = append(args, ts.Unix())
 		} else {
 			where = append(where, "t.first_seen < ?")
@@ -1115,22 +1226,22 @@ func (db *DB) buildTransmissionWhere(q PacketQuery) ([]string, []interface{}) {
 	}
 	if q.Observer != "" {
 		ids := strings.Split(q.Observer, ",")
-		placeholders := strings.Repeat("?,", len(ids))
-		placeholders = placeholders[:len(placeholders)-1]
+		for i := range ids {
+			ids[i] = strings.TrimSpace(ids[i])
+		}
+		placeholders, idArgs := stringInList(ids)
 		if db.isV3 {
-			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON obi.idx = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.id IN ("+placeholders+")"+directionFilter+")")
+			where = append(where, db.observerIn("id IN ("+placeholders+")")+directionFilter+")")
 		} else {
 			where = append(where, "EXISTS (SELECT 1 FROM observations oi WHERE oi.transmission_id = t.id AND oi.observer_id IN ("+placeholders+")"+directionFilter+")")
 		}
-		for _, id := range ids {
-			args = append(args, strings.TrimSpace(id))
-		}
+		args = append(args, idArgs...)
 	} else if q.ExcludeTx {
 		where = append(where, "EXISTS (SELECT 1 FROM observations oi WHERE oi.transmission_id = t.id"+directionFilter+")")
 	}
 	if q.Region != "" {
 		if db.isV3 {
-			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON obi.idx = oi.observer_idx WHERE oi.transmission_id = t.id AND obi.iata = ?)")
+			where = append(where, db.observerIn("iata = ?")+")")
 		} else {
 			where = append(where, "EXISTS (SELECT 1 FROM observations oi JOIN observers obi ON obi.id = oi.observer_id WHERE oi.transmission_id = t.id AND obi.iata = ?)")
 		}

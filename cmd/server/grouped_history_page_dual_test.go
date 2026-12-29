@@ -6,9 +6,11 @@ package main
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestGroupedHistoryPage_SameOnBothBackends(t *testing.T) {
@@ -169,5 +171,75 @@ func TestMemoryCapWindow_SameOnBothBackends(t *testing.T) {
 	// A tiny budget still admits the floor.
 	if w := window(nil, numTx, 1); !w.bound || w.txs != minCapPackets {
 		t.Fatalf("floor window = %+v", w)
+	}
+}
+
+// Postgres takes the matches, their number and the newest reception of a since
+// window from one pass (queryGroupedPacketsSincePG); SQLite asks per
+// transmission. Every page, past the end too, and every filter must agree.
+func TestPacketWindowPages_SameOnBothBackends(t *testing.T) {
+	d := newDualTestDB(t)
+	const base = 1767225600 // 2026-01-01T00:00:00Z
+	const outOfRange = 999999999999
+	d.exec(t, `INSERT INTO observers (idx, id, name, iata) VALUES
+		(1, 'a', 'Alpha', 'AAA'), (2, 'b', 'Bravo', 'BBB'), (3, 'c', 'Charlie', 'AAA')`)
+	obsID := 0
+	heard := func(tx, ts int) {
+		obsID++
+		d.exec(t, `INSERT INTO observations (id, transmission_id, observer_idx, direction, path_json, timestamp, snr) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			obsID, tx, 1+obsID%3, []string{"rx", "tx"}[obsID%5/4], fmt.Sprintf(`["%02x"]`, obsID%256), ts, obsID%12)
+	}
+	const n = 60
+	for tx := 1; tx <= n; tx++ {
+		var pubkey any // only adverts have one
+		if tx%2 == 0 {
+			pubkey = fmt.Sprintf("pk%d", tx%4)
+		}
+		d.exec(t, `INSERT INTO transmissions (id, hash, raw_hex, first_seen, payload_type, route_type, from_pubkey) VALUES (?, ?, 'aa', ?, ?, ?, ?)`,
+			tx, fmt.Sprintf("h%02d", tx), pgqISO(time.Unix(base+int64(tx%7)*3600, 0).UTC()), 4+tx%2, tx%3, pubkey)
+		for i := 0; i < tx%5; i++ { // every fifth is unheard
+			heard(tx, base+(tx*37%48)*3600+i*7200) // hours, so pages end inside ties
+		}
+	}
+	// Only an unformattable epoch in the window, with and without an older
+	// valid one below it.
+	heard(5, outOfRange)
+	heard(10, outOfRange)
+	heard(10, base-90*86400)
+
+	at := func(hour int) string { return pgqISO(time.Unix(base+int64(hour)*3600, 0).UTC()) }
+	typ := 4
+	for _, q := range []PacketQuery{
+		{Since: at(0)},
+		{Since: at(20)},
+		{Since: at(20), Until: at(30)},
+		{Until: at(30)},
+		{Since: at(10), Type: &typ},
+		{Since: at(10), Region: "BBB", ExcludeTx: true},
+		{Since: at(10), Observer: "a,c", Until: at(40)},
+		{Since: at(10), Observer: "b"},
+		{Since: at(10), Region: "AAA", Until: at(40)},
+		{Since: at(10), Type: &typ, Until: at(40)},
+		{Since: at(10), Node: "pk2"},
+		{Since: at(10), Hash: "h23"},
+		{Since: at(5000)}, // only the unformattable epochs
+		{Since: "2026-01-01"},
+		{},
+	} {
+		for _, p := range [][2]int{{7, 0}, {7, 7}, {7, 21}, {100, 0}, {7, 1000}, {7, math.MaxInt}} {
+			q.Limit, q.Offset = p[0], p[1]
+			grouped := same(t, d, fmt.Sprintf("QueryGroupedPackets(%+v)", q), false, func(db *DB) (*PacketResult, error) {
+				return db.QueryGroupedPackets(q)
+			})
+			for _, order := range []string{"DESC", "ASC"} {
+				q.Order = order
+				flat := same(t, d, fmt.Sprintf("QueryPackets(%+v)", q), false, func(db *DB) (*PacketResult, error) {
+					return db.QueryPackets(q)
+				})
+				if flat.Total != grouped.Total || flat.Total == 0 {
+					t.Errorf("%+v: total %d, grouped %d, want equal and above 0", q, flat.Total, grouped.Total)
+				}
+			}
+		}
 	}
 }
