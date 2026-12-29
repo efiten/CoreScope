@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -106,6 +108,7 @@ type DB struct {
 	// view/poll re-ran the full paginated query.
 	msgCacheMu sync.Mutex
 	msgCache   map[string]channelMessagesCacheEntry
+	msgSF      singleflight.Group // one query per uncached page, however many ask
 
 	// Prepared statements for frequently-called queries.
 	// Prepared once at initDB time, reused across all requests.
@@ -2382,7 +2385,150 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 	if msgs, total, ok := db.getMsgCache(cacheKey); ok {
 		return msgs, total, nil
 	}
+	v, err, _ := db.msgSF.Do(cacheKey, func() (interface{}, error) {
+		if msgs, total, ok := db.getMsgCache(cacheKey); ok { // filled since the check above
+			return channelMessagesCacheEntry{msgs: msgs, total: total}, nil
+		}
+		msgs, total, err := db.queryChannelMessages(channelHash, limit, offset, regionParam)
+		if err != nil {
+			return nil, err
+		}
+		db.setMsgCache(cacheKey, msgs, total)
+		return channelMessagesCacheEntry{msgs: msgs, total: total}, nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	e := v.(channelMessagesCacheEntry)
+	return e.msgs, e.total, nil
+}
 
+// newestChannelTxIDs returns the transmissions of one page of a channel,
+// latest observation first and the higher id first on a tie. filter is an
+// extra SQL condition on t with its arguments.
+//
+// The latest observation is a MAX over the observations of a transmission, so
+// ordering by it in SQL computes it for every message in the channel.
+// transmissions.last_seen, which the ingestor raises for every observation, is
+// never below it: a read of the channel by last_seen (idx_tx_channel_last_seen) is
+// complete once last_seen is below the last entry of a full page. It is not
+// equal to it: a repeated report raises last_seen but keeps the time of its
+// first observation. A row the ingestor has not backfilled yet has last_seen
+// 0; a channel with one is ordered in SQL, as is one with an observation time
+// that is not an integer.
+func (db *DB) newestChannelTxIDs(channelHash, filter string, filterArgs []interface{}, limit, offset int) ([]int, error) {
+	const from = ` FROM transmissions t WHERE t.channel_hash = ? AND t.payload_type = 5`
+	const latest = `COALESCE((SELECT MAX(timestamp) FROM observations WHERE transmission_id = t.id), 0)`
+	args := append([]interface{}{channelHash}, filterArgs...)
+
+	offset = min(offset, maxPageOffset)
+
+	bounded := false
+	if db.hasLastSeen {
+		// A row without observations has a latest of 0, so its last_seen may be 0.
+		var n int
+		err := db.conn.QueryRow(`SELECT 1`+from+` AND t.last_seen = 0
+			AND EXISTS (SELECT 1 FROM observations o WHERE o.transmission_id = t.id) LIMIT 1`, channelHash).Scan(&n)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		bounded = err == sql.ErrNoRows
+	}
+
+	// A bounded LIMIT, not one open result that is closed early: closing makes
+	// the Postgres driver read the rest of it first. A read that turns out too
+	// short starts over with a larger one, so that a page always comes from one
+	// statement and with that from one snapshot.
+	for want, read := offset+limit, offset+limit+channelPageSlack; bounded; read *= 4 {
+		newest, complete, err := db.newestChannelTx(`SELECT t.id, t.last_seen, `+latest+from+filter+`
+			ORDER BY t.last_seen DESC, t.id DESC LIMIT ?`, append(args[:len(args):len(args)], read), want, read)
+		if errors.Is(err, errTimeNotInteger) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !complete {
+			continue
+		}
+		ids := make([]int, 0, limit)
+		for _, e := range newest[min(offset, len(newest)):] {
+			ids = append(ids, e.id)
+		}
+		return ids, nil
+	}
+
+	rows, err := db.conn.Query(`SELECT t.id`+from+filter+`
+		ORDER BY `+latest+` DESC, t.id DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int, 0, limit)
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// maxPageOffset is where a page offset is cut off, so that offset plus limit
+// cannot overflow. No table has that many rows to skip.
+const maxPageOffset = 1 << 30
+
+// errTimeNotInteger: an imported SQLite database can hold observation times as
+// text or REAL. Only SQL orders those as before.
+var errTimeNotInteger = errors.New("an observation time is not an integer")
+
+// channelPageSlack is how many rows past the page newestChannelTxIDs reads at
+// first. Rows whose last_seen is above their latest observation use it up.
+const channelPageSlack = 64
+
+type channelTx struct {
+	id     int
+	latest int64
+}
+
+// newestChannelTx runs a query for (id, last_seen, latest observation) ordered
+// by last_seen and returns the first want rows by latest observation. complete
+// is false when the query's limit cut off a row that could belong to them.
+func (db *DB) newestChannelTx(query string, args []interface{}, want, limit int) (newest []channelTx, complete bool, err error) {
+	rows, err := db.conn.Query(query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var e channelTx
+		var seen, latest interface{} // last_seen can be a copy of such a time
+		if err := rows.Scan(&e.id, &seen, &latest); err != nil {
+			return nil, false, err
+		}
+		lastSeen, seenOK := seen.(int64)
+		var ok bool
+		if e.latest, ok = latest.(int64); !ok || !seenOK {
+			return nil, false, errTimeNotInteger
+		}
+		n++
+		if len(newest) == want && lastSeen < newest[want-1].latest {
+			return newest, true, nil
+		}
+		// Rows come nearly in order, so this inserts at or close to the end.
+		i := len(newest)
+		for i > 0 && (newest[i-1].latest < e.latest || newest[i-1].latest == e.latest && newest[i-1].id < e.id) {
+			i--
+		}
+		newest = slices.Insert(newest, i, e)
+		newest = newest[:min(len(newest), want)]
+	}
+	return newest, n < limit, rows.Err()
+}
+
+func (db *DB) queryChannelMessages(channelHash string, limit, offset int, regionParam string) ([]map[string]interface{}, int, error) {
 	regionCodes := normalizeRegionCodes(regionParam)
 	regionArgs := make([]interface{}, 0, len(regionCodes))
 	regionPlaceholders := ""
@@ -2430,55 +2576,23 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 	//    a heartbeat tx whose FirstSeen is 24h old but whose latest
 	//    observation is fresh gets pushed off page 1.
 	//
-	//    PR #1368 perf fix: use a correlated subquery for MAX(timestamp) per
-	//    transmission. With the composite index idx_observations_tx_ts
-	//    (transmission_id, timestamp) sqlite resolves MAX as an index-only
-	//    rightmost-leaf lookup — total O(N_tx · log N_obs). The previously-
-	//    used grouped derived table (`GROUP BY transmission_id` over the
-	//    whole observations table) scanned all observation rows (O(N_obs))
-	//    and blew the 1.5s perf budget on 1500 tx × 50 obs under -race.
-	//    LEFT JOIN + GROUP BY t.id was even slower because GROUP BY forced
-	//    a temp B-tree on the full transmissions×observations join.
+	//    PR #1368 perf fix: the latest observation is a correlated subquery for
+	//    MAX(timestamp) per transmission, an index-only lookup with the
+	//    composite index idx_observations_tx_ts (transmission_id, timestamp).
+	//    The previously-used grouped derived table (`GROUP BY transmission_id`
+	//    over the whole observations table) scanned all observation rows and
+	//    blew the 1.5s perf budget on 1500 tx × 50 obs under -race.
 	//
 	//    The returned page is in newest-LatestSeen-FIRST (DESC) order.
 	//    The Go side re-orders the emitted rows ASC below (fix #3) so the
 	//    contract matches the in-memory path's tail-of-msgOrder convention.
-	pageSQL := `SELECT t.id,
-		COALESCE((SELECT MAX(timestamp) FROM observations WHERE transmission_id = t.id), 0) AS latest_obs_epoch
-		FROM transmissions t
-		WHERE t.channel_hash = ? AND t.payload_type = 5
-		ORDER BY latest_obs_epoch DESC, t.id DESC
-		LIMIT ? OFFSET ?`
-	if len(regionCodes) > 0 {
-		pageSQL = `SELECT t.id,
-			COALESCE((SELECT MAX(timestamp) FROM observations WHERE transmission_id = t.id), 0) AS latest_obs_epoch
-			FROM transmissions t
-			WHERE t.channel_hash = ? AND t.payload_type = 5` + regionFilter + `
-			ORDER BY latest_obs_epoch DESC, t.id DESC
-			LIMIT ? OFFSET ?`
-	}
-	pageArgs := []interface{}{channelHash}
-	pageArgs = append(pageArgs, regionArgs...)
-	pageArgs = append(pageArgs, limit, offset)
-
-	idRows, err := db.conn.Query(pageSQL, pageArgs...)
+	pageIDs, err := db.newestChannelTxIDs(channelHash, regionFilter, regionArgs, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
-	pageIDs := make([]int, 0, limit)
-	for idRows.Next() {
-		var id int
-		var le sql.NullInt64
-		if err := idRows.Scan(&id, &le); err == nil {
-			pageIDs = append(pageIDs, id)
-		}
-	}
-	idRows.Close()
 
 	if len(pageIDs) == 0 {
-		empty := []map[string]interface{}{}
-		db.setMsgCache(cacheKey, empty, total)
-		return empty, total, nil
+		return []map[string]interface{}{}, total, nil
 	}
 
 	// 3) Fetch observations for just this page of transmissions. hops, snr
@@ -2682,8 +2796,6 @@ func (db *DB) GetChannelMessages(channelHash string, limit, offset int, region .
 	for _, e := range rowsOut {
 		messages = append(messages, e.data)
 	}
-
-	db.setMsgCache(cacheKey, messages, total)
 
 	return messages, total, nil
 }
