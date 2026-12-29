@@ -1264,10 +1264,11 @@ func (s *PacketStore) loadChunkFromID(from, to time.Time, minID int64) error {
 	s.mu.RUnlock()
 	relays := newRelayLoader(relayPM)
 
-	rows, err := s.db.conn.Query(chunkSQL, qArgs...)
+	rows, endQuery, err := s.db.queryWindowLoad(chunkSQL, qArgs...)
 	if err != nil {
 		return err
 	}
+	defer endQuery()
 	defer rows.Close()
 
 	// Local data structures — built without holding the lock.
@@ -1390,6 +1391,8 @@ func (s *PacketStore) loadChunkFromID(from, to time.Time, minID int64) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	rows.Close()
+	endQuery()
 
 	// Pick best observation for each local packet before merging.
 	for _, tx := range localPackets {
@@ -1400,7 +1403,6 @@ func (s *PacketStore) loadChunkFromID(from, to time.Time, minID int64) error {
 	if len(localPackets) == 0 {
 		return nil
 	}
-	rows.Close()
 	s.advertEvidenceMu.Lock()
 	defer s.advertEvidenceMu.Unlock()
 	ids := advertTxIDs(localPackets)

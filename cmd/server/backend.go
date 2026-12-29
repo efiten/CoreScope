@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"database/sql"
+
 	"github.com/meshcore-analyzer/mbcapqueue"
 	"github.com/meshcore-analyzer/prunequeue"
 )
@@ -21,6 +24,33 @@ func (db *DB) sqlFor(sqlite, postgres string) string {
 		return postgres
 	}
 	return sqlite
+}
+
+// queryWindowLoad runs a query that loads a window of transmissions with their
+// observations. The caller closes the rows, then calls end.
+//
+// Postgres assumes a random page read costs four sequential ones, and with that
+// it read all 7.4M observations for a window with 3% of the transmissions. The
+// lower cost holds for this transaction only: it makes other queries choose
+// worse plans.
+func (db *DB) queryWindowLoad(query string, args ...any) (rows *sql.Rows, end func(), err error) {
+	if !db.isPostgres() {
+		rows, err = db.conn.Query(query, args...)
+		return rows, func() {}, err
+	}
+	tx, err := db.conn.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	end = func() { tx.Rollback() }
+	if _, err = tx.Exec("SET LOCAL random_page_cost = 1.1"); err == nil {
+		rows, err = tx.Query(query, args...)
+	}
+	if err != nil {
+		end()
+		return nil, nil, err
+	}
+	return rows, end, nil
 }
 
 // queueAnchor is the path files kept beside the database are placed by: the

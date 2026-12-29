@@ -309,13 +309,39 @@ func TestUsersOpenIsTheOnlyServerWritePath(t *testing.T) {
 }
 
 // analyzerReadTxAllowed lists the functions allowed to open a transaction on
-// the analyzer connection, as "file:func". Each is a read snapshot: several
-// SELECTs that must see one consistent state. A transaction is never needed
-// to read one statement, and the server has no business holding one to write.
+// the analyzer connection, as "file:func". Each is a read snapshot (several
+// SELECTs that must see one consistent state) or a planner setting for one
+// SELECT, which Postgres scopes with SET LOCAL. The server has no business
+// holding a transaction to write.
 // An entry that no longer begins a transaction fails the test, so the list
 // cannot go stale and silently cover a later write.
 var analyzerReadTxAllowed = map[string]bool{
 	"scope_audit.go:ScopeAuditForwardingHeardIn": true,
+	"backend.go:queryWindowLoad":                 true,
+}
+
+// queryWindowLoad takes any SQL, so its entry in analyzerReadTxAllowed stands
+// for its callers too: there is one.
+func TestQueryWindowLoadHasOneCaller(t *testing.T) {
+	_, files := parseServerSources(t)
+	var callers []string
+	for name, f := range files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fd, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "queryWindowLoad" {
+					callers = append(callers, name+":"+fd.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	if len(callers) != 1 || callers[0] != "store.go:loadChunkFromID" {
+		t.Fatalf("queryWindowLoad is called by %v, want store.go:loadChunkFromID only", callers)
+	}
 }
 
 // analyzerSQLCallArgs maps database/sql methods that take SQL to the index of
