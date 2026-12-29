@@ -1096,13 +1096,14 @@ func (db *DB) buildTransmissionWhere(q PacketQuery) ([]string, []interface{}) {
 	}
 	if q.Node != "" {
 		pk := db.resolveNodePubkey(q.Node)
-		// #1143: exact-match on dedicated from_pubkey column.
-		where = append(where, "t.from_pubkey = ?")
+		// #1143: exact-match on dedicated from_pubkey column, which only
+		// adverts have (idx_tx_advert_pubkey_seen).
+		where = append(where, "t.from_pubkey = ? AND t.payload_type = 4")
 		args = append(args, pk)
 	}
 	if q.Channel != "" {
 		// channel_hash column is indexed for payload_type = 5; filter is exact match.
-		where = append(where, "t.channel_hash = ?")
+		where = append(where, "t.channel_hash = ? AND t.payload_type = 5")
 		args = append(args, q.Channel)
 	}
 	directionFilter := ""
@@ -1209,9 +1210,9 @@ func (db *DB) GetObservationsForHash(hash string) []map[string]interface{} {
 // single packet a human is looking at, is the trade this makes.
 //
 // Two indexed lookups, one query, regardless of how many observations the
-// transmission has: transmissions.hash via idx_transmissions_hash (the prepared
+// transmission has: transmissions.hash via its UNIQUE index (the prepared
 // stmtTxByHash), then observations.transmission_id via
-// idx_observations_transmission_id.
+// idx_observations_tx_ts.
 func (db *DB) ObservationRawHexForHash(hash string) map[int]string {
 	if db == nil || db.conn == nil || !db.hasObsRawHex || hash == "" {
 		return nil
@@ -2054,6 +2055,14 @@ func channelRegionMatchV3(txAlias, placeholders string) string {
 	)`, txAlias, placeholders)
 }
 
+// channelRegionType is the payload_type condition of the outer scan of the two
+// channel lists with a region filter. Every row of it probes observations. On
+// Postgres "+ 0" keeps the scan off idx_tx_channel_first_seen: in that index's
+// order the probes hit scattered pages, in table order neighbouring ones.
+func (db *DB) channelRegionType() string {
+	return db.sqlFor("t.payload_type = 5", "t.payload_type + 0 = 5")
+}
+
 // GetChannels returns channel list from GRP_TXT packets.
 // Queries transmissions directly (not a VIEW) to avoid observation-level
 // duplicates that could cause stale lastMessage when an older message has
@@ -2111,13 +2120,13 @@ func (db *DB) GetChannels(region ...string) ([]map[string]interface{}, error) {
 						 AND %s
 						 ORDER BY t2.first_seen DESC, t2.id DESC LIMIT 1) AS sample_json
 					FROM transmissions t
-					WHERE t.payload_type = 5
+					WHERE %s
 					AND t.channel_hash IS NOT NULL
 					AND LOWER(t.channel_hash) NOT LIKE 'enc_%%'
 					AND %s
 					GROUP BY t.channel_hash
 					ORDER BY last_activity DESC, t.channel_hash DESC`,
-					channelRegionMatchV3("t2", regionPlaceholder), channelRegionMatchV3("t", regionPlaceholder))
+					channelRegionMatchV3("t2", regionPlaceholder), db.channelRegionType(), channelRegionMatchV3("t", regionPlaceholder))
 			} else {
 				querySQL = fmt.Sprintf(`SELECT t.channel_hash,
 						COUNT(DISTINCT t.id) AS msg_count,
@@ -2252,11 +2261,12 @@ func (db *DB) GetEncryptedChannels(region ...string) ([]map[string]interface{}, 
 						COUNT(*) AS msg_count,
 						MAX(t.first_seen) AS last_activity
 					FROM transmissions t
-					WHERE t.payload_type = 5
+					WHERE %s
+					AND t.channel_hash IS NOT NULL
 					AND LOWER(t.channel_hash) LIKE 'enc_%%'
 					AND %s
 					GROUP BY t.channel_hash
-					ORDER BY last_activity DESC, t.channel_hash DESC`, channelRegionMatchV3("t", regionPlaceholder))
+					ORDER BY last_activity DESC, t.channel_hash DESC`, db.channelRegionType(), channelRegionMatchV3("t", regionPlaceholder))
 			} else {
 				querySQL = fmt.Sprintf(`SELECT t.channel_hash,
 						COUNT(DISTINCT t.id) AS msg_count,
@@ -2279,6 +2289,7 @@ func (db *DB) GetEncryptedChannels(region ...string) ([]map[string]interface{}, 
 					MAX(first_seen) AS last_activity
 				FROM transmissions
 				WHERE payload_type = 5
+				AND channel_hash IS NOT NULL -- lets SQLite use idx_tx_channel_first_seen
 				AND LOWER(channel_hash) LIKE 'enc_%'
 				GROUP BY channel_hash
 				ORDER BY last_activity DESC, channel_hash DESC`
@@ -2774,6 +2785,23 @@ func (db *DB) GetObserverPacketCounts(sinceEpoch int64) map[string]int {
 	return counts
 }
 
+// stringInList returns the placeholders and arguments of an IN list for vals
+// (not empty), padded with the last value to the next power of two up to
+// resolvedPathBatchSize, for the reason batchIDArgs gives: on Postgres the
+// driver keeps a prepared statement per statement text on each connection.
+func stringInList(vals []string) (string, []interface{}) {
+	size := 1
+	for size < len(vals) {
+		size *= 2
+	}
+	size = max(len(vals), min(size, resolvedPathBatchSize))
+	args := make([]interface{}, size)
+	for i := range args {
+		args[i] = vals[min(i, len(vals)-1)]
+	}
+	return "?" + strings.Repeat(",?", size-1), args
+}
+
 // QueryMultiNodePackets returns transmissions referencing any of the given pubkeys.
 func (db *DB) QueryMultiNodePackets(pubkeys []string, limit, offset int, order, since, until string) (*PacketResult, error) {
 	if len(pubkeys) == 0 {
@@ -2788,14 +2816,12 @@ func (db *DB) QueryMultiNodePackets(pubkeys []string, limit, offset int, order, 
 
 	// Build IN(?, ?, ...) on the dedicated from_pubkey column (#1143):
 	// exact match, indexed lookup, no JSON substring scan.
-	var args []interface{}
-	placeholders := make([]string, 0, len(pubkeys))
-	for _, pk := range pubkeys {
-		resolved := db.resolveNodePubkey(pk)
-		args = append(args, resolved)
-		placeholders = append(placeholders, "?")
+	resolved := make([]string, len(pubkeys))
+	for i, pk := range pubkeys {
+		resolved[i] = db.resolveNodePubkey(pk)
 	}
-	pkWhere := "t.from_pubkey IN (" + strings.Join(placeholders, ",") + ")"
+	placeholders, args := stringInList(resolved)
+	pkWhere := "t.payload_type = 4 AND t.from_pubkey IN (" + placeholders + ")"
 
 	var timeFilters []string
 	if since != "" {
@@ -2817,8 +2843,10 @@ func (db *DB) QueryMultiNodePackets(pubkeys []string, limit, offset int, order, 
 
 	selectCols, observerJoin := db.transmissionBaseSQL()
 	// #1345: order by ingest id (see QueryPackets comment above).
-	querySQL := fmt.Sprintf("SELECT %s FROM transmissions t %s %s ORDER BY t.id %s LIMIT ? OFFSET ?",
-		selectCols, observerJoin, w, order)
+	// The ids of the page first, so the joins run for the page only.
+	querySQL := fmt.Sprintf(`SELECT %s FROM transmissions t %s WHERE t.id IN (
+			SELECT t.id FROM transmissions t %s ORDER BY t.id %s LIMIT ? OFFSET ?)
+		ORDER BY t.id %s`, selectCols, observerJoin, w, order, order)
 
 	qArgs := make([]interface{}, len(args))
 	copy(qArgs, args)

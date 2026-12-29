@@ -37,14 +37,15 @@ CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT,
   snr REAL, rssi REAL, score INTEGER, path_json TEXT, timestamp INTEGER NOT NULL, resolved_path TEXT);
 CREATE TABLE neighbor_edges (node_a TEXT NOT NULL, node_b TEXT NOT NULL, count INTEGER DEFAULT 1,
   last_seen TEXT, PRIMARY KEY (node_a, node_b));
-CREATE INDEX idx_tx_channel_hash ON transmissions(channel_hash) WHERE payload_type = 5;
+CREATE INDEX idx_tx_channel_first_seen ON transmissions(channel_hash, first_seen) WHERE payload_type = 5;
+CREATE INDEX idx_tx_advert_pubkey_seen ON transmissions(from_pubkey, first_seen, id) WHERE payload_type = 4;
+CREATE INDEX idx_nodes_newest ON nodes(last_seen DESC, public_key);
 CREATE INDEX idx_transmissions_first_seen ON transmissions(first_seen);
-CREATE INDEX idx_transmissions_hash ON transmissions(hash);
 CREATE INDEX idx_transmissions_payload_type ON transmissions(payload_type);
 CREATE INDEX idx_transmissions_from_pubkey ON transmissions(from_pubkey);
 CREATE INDEX idx_observations_timestamp ON observations(timestamp);
-CREATE INDEX idx_observations_transmission_id ON observations(transmission_id);
-CREATE INDEX idx_observations_observer_idx ON observations(observer_idx);
+CREATE INDEX idx_observations_tx_ts ON observations(transmission_id, timestamp);
+CREATE INDEX idx_observations_observer_idx_timestamp ON observations(observer_idx, timestamp);
 """
 
 # Firmware payload types (firmware/src/Packet.h) and their share of the traffic.

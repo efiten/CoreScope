@@ -172,7 +172,14 @@ func OpenStore(dbPath string) (*Store, error) {
 }
 
 // OpenStoreWithInterval opens or creates a SQLite DB with a configurable sample interval.
-func OpenStoreWithInterval(dbPath string, sampleIntervalSec int) (_ *Store, err error) {
+func OpenStoreWithInterval(dbPath string, sampleIntervalSec int) (*Store, error) {
+	return openSQLiteStore(dbPath, sampleIntervalSec, defaultAnalysisLimit)
+}
+
+// openSQLiteStore is OpenStoreWithInterval with the row cap of
+// Config.AnalysisLimit for the statistics of indexes it builds; a negative
+// one builds none.
+func openSQLiteStore(dbPath string, sampleIntervalSec, analysisLimit int) (_ *Store, err error) {
 	dir := filepath.Dir(dbPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating data dir: %w", err)
@@ -213,7 +220,7 @@ func OpenStoreWithInterval(dbPath string, sampleIntervalSec int) (_ *Store, err 
 	if err != nil {
 		return nil, err
 	}
-	s.scheduleSQLiteAsyncMigrations()
+	s.scheduleSQLiteAsyncMigrations(analysisLimit)
 	s.loadAdvertEvidenceStatus()
 	// The observation_hops backfill is deliberately NOT scheduled here; see
 	// ScheduleObservationHopsBackfill (called from main once ingest is live).
@@ -261,7 +268,38 @@ func (s *Store) loadAdvertEvidenceStatus() {
 // These must NOT block boot. See async_migration.go for the convention. A
 // Postgres database is created at the end state (pgschema seeds every one of
 // them as done), so they never run there.
-func (s *Store) scheduleSQLiteAsyncMigrations() {
+func (s *Store) scheduleSQLiteAsyncMigrations(analysisLimit int) {
+	// PREFLIGHT: async=true reason="four index builds over transmissions (one scan each) and nodes; the indexes they replace are dropped only after all are built, so no query is without one"
+	if err := s.RunAsyncMigration(context.Background(), "query_indexes_v1", func(ctx context.Context, d *sql.DB) error {
+		run := func(stmts ...string) error {
+			for _, stmt := range stmts {
+				if _, err := d.ExecContext(ctx, stmt); err != nil {
+					return fmt.Errorf("%s: %w", stmt, err)
+				}
+			}
+			return nil
+		}
+		if err := run(dbschema.QueryIndexStatements...); err != nil {
+			return err
+		}
+		// Without statistics the channel queries do not choose the new indexes,
+		// and the daily refresh can be 24 hours away. A database that has none
+		// at all gets them from EnsurePlannerStats, for every index; asked after
+		// the builds, because that one can run between two of them.
+		// Before the drops: another connection reads new statistics only when
+		// the schema changes.
+		if analysisLimit > 0 && s.hasPlannerStats() {
+			if err := run(fmt.Sprintf("PRAGMA analysis_limit=%d", analysisLimit),
+				"ANALYZE idx_tx_channel_last_seen", "ANALYZE idx_tx_channel_first_seen",
+				"ANALYZE idx_tx_advert_pubkey_seen", "ANALYZE idx_nodes_newest"); err != nil {
+				return err
+			}
+		}
+		return run(dbschema.ReplacedIndexStatements...)
+	}); err != nil {
+		log.Printf("[migration/async] scheduling query_indexes_v1 failed: %v", err)
+	}
+
 	// PREFLIGHT: async=true reason="composite index build on observations (1.9M+ rows in prod) — converted from sync after v3.8.3"
 	var idxDone int
 	if s.db.QueryRow("SELECT 1 FROM _migrations WHERE name = 'obs_observer_ts_idx_v1'").Scan(&idxDone) != nil {
@@ -269,6 +307,10 @@ func (s *Store) scheduleSQLiteAsyncMigrations() {
 			func(ctx context.Context, d *sql.DB) error {
 				log.Println("[migration/async] Building (observer_idx, timestamp) composite index on observations...")
 				if _, err := d.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_observations_observer_idx_timestamp ON observations(observer_idx, timestamp)`); err != nil {
+					return err
+				}
+				// The composite serves every lookup by observer_idx alone.
+				if _, err := d.ExecContext(ctx, `DROP INDEX IF EXISTS idx_observations_observer_idx`); err != nil {
 					return err
 				}
 				if _, err := d.ExecContext(ctx, `INSERT INTO _migrations (name) VALUES ('obs_observer_ts_idx_v1') ON CONFLICT DO NOTHING`); err != nil {
@@ -378,7 +420,6 @@ func applySchema(db *sql.DB) error {
 			role TEXT
 		);
 
-		CREATE INDEX IF NOT EXISTS idx_nodes_last_seen ON nodes(last_seen);
 		CREATE INDEX IF NOT EXISTS idx_observers_last_seen ON observers(last_seen);
 
 		CREATE TABLE IF NOT EXISTS inactive_nodes (
@@ -413,7 +454,6 @@ func applySchema(db *sql.DB) error {
 			code2 TEXT
 		);
 
-		CREATE INDEX IF NOT EXISTS idx_transmissions_hash ON transmissions(hash);
 		CREATE INDEX IF NOT EXISTS idx_transmissions_first_seen ON transmissions(first_seen);
 		CREATE INDEX IF NOT EXISTS idx_transmissions_payload_type ON transmissions(payload_type);
 		-- idx_tx_code1 is created by the transport_codes_v1 migration below,
@@ -536,7 +576,7 @@ func applySchema(db *sql.DB) error {
 			UNIQUE(rx_pubkey, sampled_at)
 		);
 		CREATE INDEX IF NOT EXISTS idx_crf_prune ON client_rf_samples(sampled_at);
-		CREATE INDEX IF NOT EXISTS idx_crf_track ON client_rf_samples(rx_pubkey, sampled_at);
+		DROP INDEX IF EXISTS idx_crf_track; -- the UNIQUE constraint has the same columns
 
 		-- Declared region lists reported by repeaters via ANON_REQ_TYPE_REGIONS.
 		-- Observations, never state: "current" is the greatest observed_at for a
@@ -614,8 +654,6 @@ func applySchema(db *sql.DB) error {
 				path_json TEXT,
 				timestamp INTEGER NOT NULL
 			);
-			CREATE INDEX idx_observations_transmission_id ON observations(transmission_id);
-			CREATE INDEX idx_observations_observer_idx ON observations(observer_idx);
 			CREATE INDEX idx_observations_timestamp ON observations(timestamp);
 		`
 		if _, err := db.Exec(obs); err != nil {
@@ -833,7 +871,6 @@ func applySchema(db *sql.DB) error {
 	if row.Scan(&migDone) != nil {
 		log.Println("[migration] Adding channel_hash column to transmissions...")
 		db.Exec(`ALTER TABLE transmissions ADD COLUMN channel_hash TEXT DEFAULT NULL`)
-		db.Exec(`CREATE INDEX IF NOT EXISTS idx_tx_channel_hash ON transmissions(channel_hash) WHERE payload_type = 5`)
 		// Backfill: extract channel name for decrypted (CHAN) packets
 		res, err := db.Exec(`UPDATE transmissions SET channel_hash = json_extract(decoded_json, '$.channel') WHERE payload_type = 5 AND channel_hash IS NULL AND json_extract(decoded_json, '$.type') = 'CHAN'`)
 		if err == nil {
@@ -1877,6 +1914,9 @@ func (s *Store) RunIncrementalVacuum(pages int) {
 // buys nothing beyond it. 400, the value SQLite's documentation offers for the
 // bounded form, changes nothing at all on this data: it samples too few rows to
 // separate the 126,336-row partial index from the 920,700-row plain one.
+//
+// idx_tx_channel_last_seen and idx_tx_channel_first_seen have since replaced
+// idx_tx_channel_hash; the figures above are from before that.
 //
 // ANALYZE, not PRAGMA optimize. Measured on the same database: optimize is a
 // no-op here, because it only analyzes tables that the calling connection has

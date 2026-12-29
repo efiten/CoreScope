@@ -99,7 +99,7 @@ func main() {
 		}
 		log.Printf("[db] opened postgres")
 	} else {
-		store, err = OpenStoreWithInterval(cfg.DBPath, cfg.MetricsSampleInterval())
+		store, err = openSQLiteStore(cfg.DBPath, cfg.MetricsSampleInterval(), cfg.AnalysisLimit())
 		if err != nil {
 			log.Fatalf("db: %v", err)
 		}

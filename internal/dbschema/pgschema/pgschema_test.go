@@ -403,7 +403,7 @@ func TestBaselineSeedsMigrationMarkers(t *testing.T) {
 	if err := Apply(context.Background(), db, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"advert_route_evidence_v1", "content_hash_payload_bits_v1", "obs_observer_ts_idx_v1", "tx_last_seen_backfill_v1"} {
+	for _, name := range []string{"advert_route_evidence_v1", "content_hash_payload_bits_v1", "obs_observer_ts_idx_v1", "query_indexes_v1", "tx_last_seen_backfill_v1"} {
 		var status string
 		var ended sql.NullString
 		if err := db.QueryRow(`SELECT status, ended_at FROM _async_migrations WHERE name = ?`, name).Scan(&status, &ended); err != nil {
@@ -672,5 +672,71 @@ func TestUpgradeFromVersion7WithHandMadeIndex(t *testing.T) {
 	}
 	if !relationExists(t, db, "tx_from_pubkey_id_by_hand") {
 		t.Error("the hand-made index was dropped; 0008 should leave it to the operator")
+	}
+}
+
+// TestUpgradeFromVersion8WithAReader: a query that holds observations and then
+// asks for transmissions, the join order the server's queries use, must not
+// end in a deadlock with the migrations that drop the old indexes. An index an
+// operator dropped by hand does not stop them either.
+func TestUpgradeFromVersion8WithAReader(t *testing.T) {
+	db := dbxtest.OpenPostgres(t)
+	ctx := context.Background()
+	migs, err := loadMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(ctx, db, nil, migs[:8]); err != nil {
+		t.Fatalf("apply 1-8: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_observations_transmission_id`); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback() //nolint:errcheck // no-op after Commit
+	var n int
+	if err := reader.QueryRow(`SELECT COUNT(*) FROM observations`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- Apply(ctx, db, nil) }()
+
+	// Until the upgrade waits for the reader's lock on observations.
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND relation = CAST(? AS regclass)`, "observations").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Apply returned (%v) while a reader holds observations", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the upgrade never waited for the reader")
+		}
+	}
+	if err := reader.QueryRow(`SELECT COUNT(*) FROM transmissions`).Scan(&n); err != nil {
+		t.Errorf("the reader: %v", err)
+	}
+	if err := reader.Commit(); err != nil {
+		t.Errorf("the reader's commit: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("the upgrade: %v", err)
+	}
+	if err := AssertReady(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"idx_transmissions_hash", "idx_nodes_last_seen", "idx_observations_observer_idx", "idx_crf_track"} {
+		if relationExists(t, db, name) {
+			t.Errorf("%s still exists", name)
+		}
 	}
 }

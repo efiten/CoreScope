@@ -305,19 +305,23 @@ func TableHasColumn(db Querier, table, column string) (bool, error) {
 func ensureServerIndexes(rw *sql.DB) error {
 	stmts := []string{
 		`CREATE INDEX IF NOT EXISTS idx_transmissions_first_seen ON transmissions(first_seen)`,
-		`CREATE INDEX IF NOT EXISTS idx_transmissions_hash ON transmissions(hash)`,
 		`CREATE INDEX IF NOT EXISTS idx_transmissions_payload_type ON transmissions(payload_type)`,
 		`CREATE INDEX IF NOT EXISTS idx_observations_timestamp ON observations(timestamp)`,
-		`CREATE INDEX IF NOT EXISTS idx_observations_transmission_id ON observations(transmission_id)`,
 		// Composite covers GetChannelMessages' grouped MAX(timestamp) per
 		// transmission_id (issue #1366 / PR #1368). With this index sqlite can
 		// satisfy the aggregate index-only without touching the heap.
 		`CREATE INDEX IF NOT EXISTS idx_observations_tx_ts ON observations(transmission_id, timestamp)`,
+		// Covered by the composite above, for a lookup by transmission_id alone too.
+		// PREFLIGHT: async=false reason="DROP INDEX frees the pages of the index; no table is read"
+		`DROP INDEX IF EXISTS idx_observations_transmission_id`,
 	}
 	for _, s := range stmts {
 		if _, err := rw.Exec(s); err != nil {
 			return fmt.Errorf("ensure index %q: %w", s, err)
 		}
+	}
+	if err := ensureHashIndex(rw); err != nil {
+		return err
 	}
 	// observer_idx (v3) vs observer_id (v2) — probe + index the matching one.
 	hasIdx, err := TableHasColumn(rw, "observations", "observer_idx")
@@ -325,7 +329,7 @@ func ensureServerIndexes(rw *sql.DB) error {
 		return err
 	}
 	if hasIdx {
-		if _, err := rw.Exec(`CREATE INDEX IF NOT EXISTS idx_observations_observer_idx ON observations(observer_idx)`); err != nil {
+		if err := ensureObserverIdxIndex(rw); err != nil {
 			return err
 		}
 	}
@@ -341,35 +345,78 @@ func ensureServerIndexes(rw *sql.DB) error {
 	return nil
 }
 
-// ensureChannelIndexes speeds up /api/channels and
-// /api/channels/{hash}/messages.
-//
-//   - idx_transmissions_channel_hash_payload adds first_seen to the
-//     existing channel_hash index (cmd/ingestor/db.go migration
-//     'channel_hash_v1', idx_tx_channel_hash) so GetChannels' "latest
-//     message" correlated subquery (channel_hash + payload_type, ORDER BY
-//     first_seen DESC LIMIT 1) and GetChannelMessages' count/page queries
-//     resolve as index-order scans instead of sorting per channel.
-//   - idx_observers_iata_norm indexes the UPPER(TRIM(iata)) expression
-//     that GetChannels/GetEncryptedChannels/GetChannelMessages use for
-//     region filtering; a plain index on iata can't be used under that
-//     expression, so the expression itself is indexed.
-//
-// transmissions.channel_hash itself is added by the ingestor's legacy
-// 'channel_hash_v1' migration (cmd/ingestor/db.go), not by this package,
-// so it isn't guaranteed to exist yet on every DB Apply runs against —
-// probe before indexing, same pattern as the observer_idx/observer_id
-// probe in ensureServerIndexes above.
-func ensureChannelIndexes(rw *sql.DB) error {
-	hasChannelHash, err := TableHasColumn(rw, "transmissions", "channel_hash")
-	if err != nil {
+// ensureHashIndex drops idx_transmissions_hash when the UNIQUE constraint on
+// transmissions.hash already indexes the column, which is every schema
+// CoreScope creates. Without the constraint the index is needed.
+func ensureHashIndex(rw *sql.DB) error {
+	var covered bool
+	if err := rw.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM pragma_index_list('transmissions') l
+		WHERE l."unique" = 1 AND l.partial = 0
+		  AND (SELECT name FROM pragma_index_info(l.name) WHERE seqno = 0) = 'hash')`).Scan(&covered); err != nil {
+		return fmt.Errorf("inspect the indexes of transmissions.hash: %w", err)
+	}
+	// PREFLIGHT: async=false reason="DROP INDEX frees the pages of the index; no table is read"
+	stmt := `DROP INDEX IF EXISTS idx_transmissions_hash`
+	if !covered {
+		stmt = `CREATE INDEX IF NOT EXISTS idx_transmissions_hash ON transmissions(hash)`
+	}
+	_, err := rw.Exec(stmt)
+	return err
+}
+
+// ensureObserverIdxIndex drops idx_observations_observer_idx once the
+// (observer_idx, timestamp) composite, which an ingestor migration builds in
+// the background, covers it.
+func ensureObserverIdxIndex(rw *sql.DB) error {
+	var covered bool
+	if err := rw.QueryRow(`SELECT EXISTS (SELECT 1 FROM sqlite_master
+		WHERE type = 'index' AND name = 'idx_observations_observer_idx_timestamp')`).Scan(&covered); err != nil {
 		return err
 	}
-	if hasChannelHash {
-		if _, err := rw.Exec(`CREATE INDEX IF NOT EXISTS idx_transmissions_channel_hash_payload ON transmissions(channel_hash, payload_type, first_seen)`); err != nil {
-			return fmt.Errorf("ensure idx_transmissions_channel_hash_payload: %w", err)
-		}
+	// PREFLIGHT: async=false reason="DROP INDEX frees the pages of the index; no table is read"
+	stmt := `DROP INDEX IF EXISTS idx_observations_observer_idx`
+	if !covered {
+		stmt = `CREATE INDEX IF NOT EXISTS idx_observations_observer_idx ON observations(observer_idx)`
 	}
+	_, err := rw.Exec(stmt)
+	return err
+}
+
+// QueryIndexStatements builds the indexes the node and channel pages read in
+// order, and ReplacedIndexStatements drops the ones they replace. The ingestor
+// runs them once, in the background; pgschema migrations 9 to 13 are the
+// Postgres form.
+//
+//   - idx_tx_channel_last_seen: the newest messages of a channel.
+//   - idx_tx_channel_first_seen: the channel list (count and last message per
+//     channel). Partial, so it holds the channel messages only, where
+//     idx_transmissions_channel_hash_payload holds every transmission.
+//   - idx_tx_advert_pubkey_seen: the adverts of one node, by time, and the
+//     adverts without a from_pubkey (the startup backfill). Only adverts have a
+//     from_pubkey; a query must say payload_type = 4 as a literal to use it.
+//     The id lets Postgres find a node's newest adverts from the index alone.
+//   - idx_nodes_newest: the most recently heard nodes.
+var QueryIndexStatements = []string{
+	`CREATE INDEX IF NOT EXISTS idx_tx_channel_last_seen ON transmissions(channel_hash, last_seen DESC, id DESC) WHERE payload_type = 5`,
+	`CREATE INDEX IF NOT EXISTS idx_tx_channel_first_seen ON transmissions(channel_hash, first_seen) WHERE payload_type = 5`,
+	`CREATE INDEX IF NOT EXISTS idx_tx_advert_pubkey_seen ON transmissions(from_pubkey, first_seen, id) WHERE payload_type = 4`,
+	`CREATE INDEX IF NOT EXISTS idx_nodes_newest ON nodes(last_seen DESC, public_key)`,
+}
+
+// ReplacedIndexStatements: see QueryIndexStatements.
+var ReplacedIndexStatements = []string{
+	`DROP INDEX IF EXISTS idx_transmissions_channel_hash_payload`,
+	`DROP INDEX IF EXISTS idx_tx_channel_hash`,
+	`DROP INDEX IF EXISTS idx_nodes_last_seen`,
+}
+
+// ensureChannelIndexes indexes the UPPER(TRIM(iata)) expression that
+// GetChannels, GetEncryptedChannels and GetChannelMessages use for region
+// filtering; a plain index on iata can't be used under that expression, so the
+// expression itself is indexed. The channel indexes on transmissions are in
+// QueryIndexStatements.
+func ensureChannelIndexes(rw *sql.DB) error {
 	if _, err := rw.Exec(`CREATE INDEX IF NOT EXISTS idx_observers_iata_norm ON observers(UPPER(TRIM(iata)))`); err != nil {
 		return fmt.Errorf("ensure idx_observers_iata_norm: %w", err)
 	}

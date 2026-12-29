@@ -391,8 +391,11 @@ func (c *Config) AnalysisLimit() int {
 	if c.DB != nil && c.DB.AnalysisLimit != 0 {
 		return c.DB.AnalysisLimit
 	}
-	return 10000
+	return defaultAnalysisLimit
 }
+
+// defaultAnalysisLimit: see Config.AnalysisLimit.
+const defaultAnalysisLimit = 10000
 
 // ShouldValidateSignatures returns true (default) unless explicitly disabled.
 func (c *Config) ShouldValidateSignatures() bool {

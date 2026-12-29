@@ -1029,6 +1029,10 @@ An already running older server keeps answering. Migrations are forward-only: an
 refuses a database a newer one has migrated, so take a [backup](#backups-and-restore) first if
 you may need to go back.
 
+**Schema versions 9 to 13** build four indexes for the channel and node pages and drop seven they
+replace. A drop waits for every running read of its table, and later reads of that table queue
+behind it: do not upgrade while a `pg_dump` runs.
+
 **Schema version 8** rebuilds `idx_transmissions_from_pubkey` as `(from_pubkey, id)`. The node
 page reads a node's newest packets through this index, and without `id` in it PostgreSQL read
 every packet the node had ever sent. On the first ingestor start after the upgrade:

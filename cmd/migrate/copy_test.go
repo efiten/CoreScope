@@ -33,7 +33,7 @@ var pgSeedMigrations = []string{
 	"observers_last_packet_at_v1", "scope_name_v1", "transport_codes_v1",
 }
 
-var pgSeedAsync = []string{"advert_route_evidence_v1", "content_hash_payload_bits_v1", "obs_observer_ts_idx_v1", "tx_last_seen_backfill_v1"}
+var pgSeedAsync = []string{"advert_route_evidence_v1", "content_hash_payload_bits_v1", "obs_observer_ts_idx_v1", "query_indexes_v1", "tx_last_seen_backfill_v1"}
 
 // bigID is 2^53+1: the smallest integer a float64 cannot hold, so any
 // conversion through float on the way would show.

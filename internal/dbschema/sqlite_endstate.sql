@@ -361,9 +361,6 @@ CREATE INDEX idx_client_recept_rxat ON client_receptions(rx_at);
 -- index idx_crf_prune
 CREATE INDEX idx_crf_prune ON client_rf_samples(sampled_at);
 
--- index idx_crf_track
-CREATE INDEX idx_crf_track ON client_rf_samples(rx_pubkey, sampled_at);
-
 -- index idx_cro_forwarder
 CREATE INDEX idx_cro_forwarder ON client_rx_observations(forwarder, rx_at);
 
@@ -394,23 +391,17 @@ CREATE INDEX idx_ndr_target ON node_declared_regions(target, observed_at);
 -- index idx_nodes_foreign_advert
 CREATE INDEX idx_nodes_foreign_advert ON nodes(foreign_advert) WHERE foreign_advert = 1;
 
--- index idx_nodes_last_seen
-CREATE INDEX idx_nodes_last_seen ON nodes(last_seen);
+-- index idx_nodes_newest
+CREATE INDEX idx_nodes_newest ON nodes(last_seen DESC, public_key);
 
 -- index idx_observations_dedup
 CREATE UNIQUE INDEX idx_observations_dedup ON observations(transmission_id, observer_idx, COALESCE(path_json, ''), (direction IS 'tx'));
-
--- index idx_observations_observer_idx
-CREATE INDEX idx_observations_observer_idx ON observations(observer_idx);
 
 -- index idx_observations_observer_idx_timestamp
 CREATE INDEX idx_observations_observer_idx_timestamp ON observations(observer_idx, timestamp);
 
 -- index idx_observations_timestamp
 CREATE INDEX idx_observations_timestamp ON observations(timestamp);
-
--- index idx_observations_transmission_id
-CREATE INDEX idx_observations_transmission_id ON observations(transmission_id);
 
 -- index idx_observations_tx_ts
 CREATE INDEX idx_observations_tx_ts ON observations(transmission_id, timestamp);
@@ -428,23 +419,23 @@ CREATE INDEX idx_observers_iata_norm ON observers(UPPER(TRIM(iata)));
 -- index idx_observers_last_seen
 CREATE INDEX idx_observers_last_seen ON observers(last_seen);
 
--- index idx_transmissions_channel_hash_payload
-CREATE INDEX idx_transmissions_channel_hash_payload ON transmissions(channel_hash, payload_type, first_seen);
-
 -- index idx_transmissions_first_seen
 CREATE INDEX idx_transmissions_first_seen ON transmissions(first_seen);
 
 -- index idx_transmissions_from_pubkey
 CREATE INDEX idx_transmissions_from_pubkey ON transmissions(from_pubkey);
 
--- index idx_transmissions_hash
-CREATE INDEX idx_transmissions_hash ON transmissions(hash);
-
 -- index idx_transmissions_payload_type
 CREATE INDEX idx_transmissions_payload_type ON transmissions(payload_type);
 
--- index idx_tx_channel_hash
-CREATE INDEX idx_tx_channel_hash ON transmissions(channel_hash) WHERE payload_type = 5;
+-- index idx_tx_advert_pubkey_seen
+CREATE INDEX idx_tx_advert_pubkey_seen ON transmissions(from_pubkey, first_seen, id) WHERE payload_type = 4;
+
+-- index idx_tx_channel_first_seen
+CREATE INDEX idx_tx_channel_first_seen ON transmissions(channel_hash, first_seen) WHERE payload_type = 5;
+
+-- index idx_tx_channel_last_seen
+CREATE INDEX idx_tx_channel_last_seen ON transmissions(channel_hash, last_seen DESC, id DESC) WHERE payload_type = 5;
 
 -- index idx_tx_code1
 CREATE INDEX idx_tx_code1 ON transmissions(code1) WHERE code1 IS NOT NULL;
