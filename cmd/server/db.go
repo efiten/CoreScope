@@ -15,7 +15,6 @@ import (
 	"time"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
-	"github.com/meshcore-analyzer/dbschema"
 	"github.com/meshcore-analyzer/mbcapqueue"
 	"github.com/meshcore-analyzer/packetpath"
 	"github.com/meshcore-analyzer/prunequeue"
@@ -63,6 +62,8 @@ type DB struct {
 	hasDeclaredRegionsTable bool   // node_declared_regions table exists at startup (#1975); read via declaredRegionsTablePresent
 	hasMultibyteSupCols     bool   // nodes/inactive_nodes have multibyte_sup/multibyte_evidence (#903)
 	hasLastSeen             bool   // transmissions.last_seen column exists (#1690)
+
+	observerColsComplete atomic.Bool // see optionalObserverCols
 
 	// Postgres only, set by openPostgresControl (control_pg.go) and nil when
 	// the control tables are unavailable: the control pool and the queues on
@@ -1635,6 +1636,48 @@ func (db *DB) getObservationsForTransmissions(txIDs []int) map[int][]map[string]
 	return result
 }
 
+// observerOptionalCols says which of the observers columns that a migration
+// added later this database has.
+type observerOptionalCols struct {
+	canRelay, canRelaySeen, role bool
+}
+
+// optionalObserverCols probes the observers table until it has all of them and
+// then remembers the answer: columns are only ever added, by the ingestor,
+// possibly after this server started. A probe that fails reads as absent and
+// is not remembered.
+func (db *DB) optionalObserverCols() observerOptionalCols {
+	all := observerOptionalCols{canRelay: true, canRelaySeen: true, role: true}
+	if db.observerColsComplete.Load() {
+		return all
+	}
+	cols, err := schemaColumns(context.Background(), db.conn, "observers")
+	if err != nil {
+		return observerOptionalCols{}
+	}
+	c := observerOptionalCols{cols["can_relay"], cols["can_relay_seen"], cols["role"]}
+	if c == all {
+		db.observerColsComplete.Store(true)
+	}
+	return c
+}
+
+// selectClauses returns the expressions that read can_relay, can_relay_seen
+// and role, or their defaults where the column is missing.
+func (c observerOptionalCols) selectClauses() string {
+	canRelay, canRelaySeen, role := "1", "0", "NULL"
+	if c.canRelay {
+		canRelay = "COALESCE(can_relay, 1)"
+	}
+	if c.canRelaySeen {
+		canRelaySeen = "COALESCE(can_relay_seen, 0)"
+	}
+	if c.role {
+		role = "role"
+	}
+	return canRelay + ", " + canRelaySeen + ", " + role
+}
+
 // GetObservers returns active observers (not soft-deleted) sorted by last_seen DESC.
 func (db *DB) GetObservers() ([]Observer, error) {
 	// Issue #1290: can_relay is read via COALESCE(can_relay, 1). The
@@ -1643,22 +1686,10 @@ func (db *DB) GetObservers() ([]Observer, error) {
 	// PR #1624 MAJOR-2: can_relay_seen is the tri-state sentinel — 1
 	// means the ingestor explicitly wrote a value, 0 means "unknown"
 	// and the server returns CanRelay=nil so the UI shows no badge.
-	canRelayClause := "COALESCE(can_relay, 1)"
-	canRelaySeenClause := "0"
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay"); !hasCol {
-		canRelayClause = "1"
-	}
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay_seen"); hasCol {
-		canRelaySeenClause = "COALESCE(can_relay_seen, 0)"
-	}
-	roleClause := "NULL"
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "role"); hasCol {
-		roleClause = "role"
-	}
 	rows, err := db.conn.Query(`SELECT id, name, iata, last_seen, first_seen, packet_count,
 		model, firmware, client_version, radio, battery_mv, uptime_secs, NULLIF(noise_floor, 0), last_packet_at,
 		clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at,
-		` + canRelayClause + `, ` + canRelaySeenClause + `, ` + roleClause + `
+		` + db.optionalObserverCols().selectClauses() + `
 		FROM observers WHERE inactive IS NULL OR inactive = 0 ORDER BY last_seen DESC NULLS LAST, ` + db.observerRowOrder() + ` DESC`)
 	if err != nil {
 		return nil, err
@@ -1712,7 +1743,7 @@ func (db *DB) GetObservers() ([]Observer, error) {
 func (db *DB) GetNonRelayObserverPubkeys() ([]string, error) {
 	// Graceful no-op when can_relay column is absent (legacy DB / older
 	// test fixture). Avoids noisy schema-degradation log spam.
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay"); !hasCol {
+	if !db.optionalObserverCols().canRelay {
 		return nil, nil
 	}
 	rows, err := db.conn.Query(`SELECT LOWER(id) FROM observers
@@ -1738,7 +1769,7 @@ func (db *DB) GetNonRelayObserverPubkeys() ([]string, error) {
 // this to render tri-state — observers NOT in this set are "unknown"
 // and the UI shows no badge.
 func (db *DB) GetCanRelaySeenObserverPubkeys() ([]string, error) {
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay_seen"); !hasCol {
+	if !db.optionalObserverCols().canRelaySeen {
 		return nil, nil
 	}
 	rows, err := db.conn.Query(`SELECT LOWER(id) FROM observers
@@ -1765,22 +1796,10 @@ func (db *DB) GetObserverByID(id string) (*Observer, error) {
 	var clockSkewCount sql.NullInt64
 	var noiseFloor sql.NullFloat64
 	var canRelay, canRelaySeen int
-	canRelayClause := "COALESCE(can_relay, 1)"
-	canRelaySeenClause := "0"
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay"); !hasCol {
-		canRelayClause = "1"
-	}
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "can_relay_seen"); hasCol {
-		canRelaySeenClause = "COALESCE(can_relay_seen, 0)"
-	}
-	roleClause := "NULL"
-	if hasCol, _ := dbschema.TableHasColumn(db.conn, "observers", "role"); hasCol {
-		roleClause = "role"
-	}
 	err := db.conn.QueryRow(`SELECT id, name, iata, last_seen, first_seen, packet_count,
 		model, firmware, client_version, radio, battery_mv, uptime_secs, NULLIF(noise_floor, 0), last_packet_at,
 		clock_skew_seconds, clock_skew_count_24h, clock_last_naive_at,
-		`+canRelayClause+`, `+canRelaySeenClause+`, `+roleClause+`
+		`+db.optionalObserverCols().selectClauses()+`
 		FROM observers WHERE id = ?`, id).
 		Scan(&o.ID, &o.Name, &o.IATA, &o.LastSeen, &o.FirstSeen, &o.PacketCount,
 			&o.Model, &o.Firmware, &o.ClientVersion, &o.Radio, &batteryMv, &uptimeSecs, &noiseFloor, &o.LastPacketAt,
