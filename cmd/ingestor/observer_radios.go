@@ -104,8 +104,8 @@ func (s *Store) recordObservationRadio(observationID int64, radioID string) {
 	if observationID == 0 || radioID == "" {
 		return
 	}
-	if _, err := s.stmtInsertObservationRadio.Exec(observationID, radioID); err != nil {
-		s.Stats.WriteErrors.Add(1)
+	if _, err := s.stmt(s.stmtInsertObservationRadio).Exec(observationID, radioID); err != nil {
+		s.count(&s.Stats.WriteErrors, 1)
 		log.Printf("[db] observation radio (non-fatal): %v", err)
 	}
 }

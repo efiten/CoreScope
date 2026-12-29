@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -140,6 +141,12 @@ type Store struct {
 	// resolved_path (#1784). Set once at startup; the zero value is the
 	// default, every length counts.
 	pathTrust packetpath.TrustConfig
+
+	// packetTx is the open transaction of the packet InsertTransmission is
+	// storing, nil outside it. Guarded by writerMu; see stmt.
+	packetTx *sql.Tx
+	txCounts []txCount                 // counted in packetTx, added to Stats when it ends
+	stmtHook func(*sql.Stmt) *sql.Stmt // test-only: a stand-in for a statement, or nil
 
 	// relayTouched is the debounce map for touchRelayNodesLocked:
 	// pubkey -> rxTime of the last last_seen write (#1598). Guarded by
@@ -1122,7 +1129,9 @@ func (s *Store) prepareStatements() error {
 	if err != nil {
 		return err
 	}
-	s.insertTransmission = insertTransmissionFunc(s.pg, s.stmtInsertTransmission)
+	s.insertTransmission = func(args ...any) (int64, error) {
+		return insertTransmissionFunc(s.pg, s.stmt(s.stmtInsertTransmission))(args...)
+	}
 
 	s.stmtUpdateTxFirstSeen, err = s.db.Prepare("UPDATE transmissions SET first_seen = ? WHERE id = ?")
 	if err != nil {
@@ -1299,16 +1308,48 @@ func (s *Store) prepareStatements() error {
 	return nil
 }
 
+// stmt returns the prepared statement st, bound to the packet transaction if
+// one is open. Caller holds writerMu.
+func (s *Store) stmt(st *sql.Stmt) *sql.Stmt {
+	if s.stmtHook != nil {
+		if fake := s.stmtHook(st); fake != nil {
+			return fake
+		}
+	}
+	if s.packetTx != nil {
+		return s.packetTx.Stmt(st)
+	}
+	return st
+}
+
+type txCount struct {
+	counter *atomic.Int64
+	n       int64
+}
+
+// count adds n to one of the Stats counters. In a packet transaction it waits
+// for the end: a transaction that was not committed is run again without one,
+// which counts the same things. Caller holds writerMu.
+func (s *Store) count(counter *atomic.Int64, n int64) {
+	if s.packetTx != nil {
+		s.txCounts = append(s.txCounts, txCount{counter, n})
+		return
+	}
+	counter.Add(n)
+}
+
 // InsertTransmission inserts a decoded packet into transmissions + observations.
 // Returns true if a new transmission was created (not a duplicate hash).
+//
+// The packet's statements share one transaction: committed one by one, each
+// would wait for its own fsync.
 func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	hash := data.Hash
 	if hash == "" {
 		return false, nil
 	}
 
-	// Wait/hold instrumentation (#1340). The hot path uses prepared
-	// statements that auto-commit; gate the whole function under
+	// Wait/hold instrumentation (#1340). Gate the whole function under
 	// writerMu so concurrent mqtt_handler inserts queue behind any
 	// other writer (vacuum, prune, neighbor-builder) and the wait is
 	// Go-visible.
@@ -1332,18 +1373,93 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// arrives (#2569); a shifted copy's hops are payload bytes.
 	shifted := s.shiftedCopyLocked(data, rxTime)
 
+	isNew, observed, err := s.storePacketInTx(data, rxTime, ingestNow, shifted)
+	if errors.Is(err, errPacketTxAborted) {
+		log.Printf("[db] %v; storing the packet statement by statement", err)
+		isNew, observed, err = s.storePacket(data, rxTime, ingestNow, shifted)
+	}
+	if err != nil {
+		return isNew, err
+	}
+	if isNew {
+		s.Stats.TransmissionsInserted.Add(1)
+	} else {
+		s.Stats.DuplicateTransmissions.Add(1)
+	}
+	if observed {
+		s.Stats.ObservationsInserted.Add(1)
+	}
+	// One WAL commit per stored packet, for the commit pressure on the perf page.
+	s.Stats.WALCommits.Add(1)
+	return isNew, nil
+}
+
+// errPacketTxAborted is a packet transaction that did not start or did not
+// commit, so nothing of the packet is stored. On Postgres a statement that fails undoes the whole
+// transaction, also where storePacket treats its error as non-fatal; on SQLite
+// it undoes only itself.
+var errPacketTxAborted = errors.New("packet transaction not committed")
+
+// storePacketInTx runs storePacket in one transaction. After an error nothing
+// of the packet is stored. The exception is a connection lost during COMMIT,
+// which may have succeeded: the caller's retry then finds the row by its hash.
+func (s *Store) storePacketInTx(data *PacketData, rxTime, ingestNow string, shifted bool) (isNew, observed bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		// Also what BEGIN on a pooled connection that died in the meantime
+		// ends in. Its error does not say so, but the next statement gets a
+		// new connection or an error that does.
+		return false, false, fmt.Errorf("%w: begin: %w", errPacketTxAborted, err)
+	}
+	s.packetTx = tx
+	s.txCounts = s.txCounts[:0]
+	committed := false
+	// Also after a panic, which the message handler recovers: an open
+	// transaction would keep the only connection, and with it every later write.
+	defer func() {
+		s.packetTx = nil
+		if !committed {
+			tx.Rollback() //nolint:errcheck // the error that led here counts
+			clear(s.relayTouched)
+		}
+		// What was written counts once committed, a failed write also when the
+		// connection was lost, but not when the packet is stored again here.
+		for _, c := range s.txCounts {
+			if committed || c.counter == &s.Stats.WriteErrors && !errors.Is(err, errPacketTxAborted) {
+				c.counter.Add(c.n)
+			}
+		}
+	}()
+	isNew, observed, err = s.storePacket(data, rxTime, ingestNow, shifted)
+	if err != nil {
+		return false, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		if dbx.IsTransientConnError(err) {
+			// The commit may have succeeded, and then the retry finds the row.
+			return isNew, false, err
+		}
+		return false, false, fmt.Errorf("%w: %w", errPacketTxAborted, err)
+	}
+	committed = true
+	return isNew, observed, nil
+}
+
+// storePacket runs the statements that store one packet, in the packet
+// transaction if one is open. observed is whether the observation was stored.
+func (s *Store) storePacket(data *PacketData, rxTime, ingestNow string, shifted bool) (isNew, observed bool, err error) {
+	hash := data.Hash
 	var txID int64
-	isNew := false
 
 	// Check for existing transmission
 	var existingID int64
 	var existingFirstSeen string
-	err := s.stmtGetTxByHash.QueryRow(hash).Scan(&existingID, &existingFirstSeen)
+	err = s.stmt(s.stmtGetTxByHash).QueryRow(hash).Scan(&existingID, &existingFirstSeen)
 	if err == nil {
 		// Existing transmission
 		txID = existingID
 		if rxTime < existingFirstSeen {
-			_, _ = s.stmtUpdateTxFirstSeen.Exec(rxTime, txID)
+			_, _ = s.stmt(s.stmtUpdateTxFirstSeen).Exec(rxTime, txID)
 		}
 	} else {
 		// New transmission
@@ -1360,23 +1476,19 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 			nilIfEmpty(data.Code2),
 		)
 		if err != nil {
-			s.Stats.WriteErrors.Add(1)
-			return false, fmt.Errorf("insert transmission: %w", err)
+			s.count(&s.Stats.WriteErrors, 1)
+			return false, false, fmt.Errorf("insert transmission: %w", err)
 		}
-		s.Stats.TransmissionsInserted.Add(1)
 	}
 
-	if !isNew {
-		s.Stats.DuplicateTransmissions.Add(1)
-	}
 	// Capture route evidence BEFORE the observation conflict update can erase
 	// a different route. Duplicate evidence is a read-only indexed probe.
 	// Analytics failures must not drop core observations or liveness updates;
 	// known evidence is a lower bound when an evidence read/write fails.
 	if data.PayloadType == 4 {
 		if bit := packetpath.AdvertRouteEvidence(data.RawHex); bit != 0 {
-			if _, err := s.stmtInsertAdvertEvidence.Exec(txID, bit, txID, bit); err != nil {
-				s.Stats.WriteErrors.Add(1)
+			if _, err := s.stmt(s.stmtInsertAdvertEvidence).Exec(txID, bit, txID, bit); err != nil {
+				s.count(&s.Stats.WriteErrors, 1)
 				log.Printf("[db] record advert route evidence (non-fatal): %v", err)
 			}
 		}
@@ -1386,19 +1498,19 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	var observerIdx *int64
 	if data.ObserverID != "" {
 		var idx int64
-		err := s.stmtGetObserverIdx.QueryRow(data.ObserverID).Scan(&idx)
+		err := s.stmt(s.stmtGetObserverIdx).QueryRow(data.ObserverID).Scan(&idx)
 		if err == nil {
 			observerIdx = &idx
 			// observer.last_seen and last_packet_at answer "when did the analyzer
 			// last hear from this observer" — both are ingest-time questions.
 			// Per-packet rxTime is stored separately on observations/transmissions
 			// using envelope time (see InsertTransmission above). See #1465.
-			_, _ = s.stmtUpdateObserverLastSeen.Exec(ingestNow, ingestNow, ingestNow, ingestNow, idx)
+			_, _ = s.stmt(s.stmtUpdateObserverLastSeen).Exec(ingestNow, ingestNow, ingestNow, ingestNow, idx)
 		} else if dbx.IsTransientConnError(err) {
 			// As for the observation insert below: storing it now would give
 			// it a NULL observer_idx. The caller retries (insert_retry.go).
-			s.Stats.WriteErrors.Add(1)
-			return isNew, fmt.Errorf("observer lookup: %w", err)
+			s.count(&s.Stats.WriteErrors, 1)
+			return isNew, false, fmt.Errorf("observer lookup: %w", err)
 		}
 	}
 
@@ -1408,7 +1520,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// evidence independently of whether the new frame contributes a bit.
 	if !isNew && data.PayloadType == 4 && observerIdx != nil && data.RawHex != "" {
 		if err := s.preserveLegacyAdvertObservation(txID, *observerIdx, data.PathJSON, data.Direction); err != nil {
-			s.Stats.WriteErrors.Add(1)
+			s.count(&s.Stats.WriteErrors, 1)
 			log.Printf("[db] preserve legacy advert evidence (non-fatal): %v", err)
 		}
 	}
@@ -1438,25 +1550,25 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// id comes back for a new and for an existing observation alike (#1869).
 	var obsID int64
 	snr, rssi := lora.NormalizeSignal(data.SNR, data.RSSI)
-	err = s.stmtInsertObservation.QueryRow(
+	err = s.stmt(s.stmtInsertObservation).QueryRow(
 		txID, observerIdx, data.Direction,
 		snr, rssi, data.Score,
 		data.PathJSON, epochTs, nilIfEmpty(data.RawHex),
 		nilIfEmpty(resolvedJSON),
 	).Scan(&obsID)
 	if err != nil {
-		s.Stats.WriteErrors.Add(1)
+		s.count(&s.Stats.WriteErrors, 1)
 		// A lost connection is the caller's to retry (insert_retry.go): the
 		// transmission row may be committed already, and returning nil here
 		// would leave it without this observation. The retry finds the row by
 		// hash and every statement above is safe to run again. Anything else
 		// the database refused stays non-fatal.
 		if dbx.IsTransientConnError(err) {
-			return isNew, fmt.Errorf("insert observation: %w", err)
+			return isNew, false, fmt.Errorf("insert observation: %w", err)
 		}
 		log.Printf("[db] observation insert (non-fatal): %v", err)
 	} else {
-		s.Stats.ObservationsInserted.Add(1)
+		observed = true
 		s.recordObservationRadio(obsID, data.RxRadioID)
 		// #1598: refresh last_seen from flood relay activity, not just ADVERTs.
 		// #2329: only a unique prefix proves which node transmitted. Liveness
@@ -1468,16 +1580,12 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 		// #1690: bump transmissions.last_seen so cold-load can filter on
 		// effective recency. Conditional `last_seen < ?` so we never go
 		// backwards on out-of-order ingest.
-		if _, err := s.stmtBumpTxLastSeen.Exec(epochTs, txID, epochTs); err != nil {
+		if _, err := s.stmt(s.stmtBumpTxLastSeen).Exec(epochTs, txID, epochTs); err != nil {
 			log.Printf("[db] tx last_seen bump (non-fatal): %v", err)
 		}
 	}
 
-	// Each prepared-stmt Exec auto-commits. Count one WAL commit per
-	// successful InsertTransmission so the perf page sees commit pressure.
-	s.Stats.WALCommits.Add(1)
-
-	return isNew, nil
+	return isNew, observed, nil
 }
 
 // UpsertNode inserts or updates a node.
@@ -2458,9 +2566,9 @@ func (s *Store) touchRelayNodesLocked(pubkeys []string, rxTime string) {
 		if last, ok := s.relayTouched[pk]; ok && ts.Sub(last) < relayTouchDebounce {
 			continue
 		}
-		res, err := s.stmtTouchNodeLastSeen.Exec(stamp, pk, stamp)
+		res, err := s.stmt(s.stmtTouchNodeLastSeen).Exec(stamp, pk, stamp)
 		if err != nil {
-			s.Stats.WriteErrors.Add(1)
+			s.count(&s.Stats.WriteErrors, 1)
 			continue
 		}
 		// Debounce on attempt, not on row match: an unknown pubkey would
@@ -2472,7 +2580,7 @@ func (s *Store) touchRelayNodesLocked(pubkeys []string, rxTime string) {
 		// is newer than anything this window would have written.
 		s.relayTouched[pk] = ts
 		if n, _ := res.RowsAffected(); n > 0 {
-			s.Stats.RelayTouches.Add(n)
+			s.count(&s.Stats.RelayTouches, n)
 		}
 	}
 }

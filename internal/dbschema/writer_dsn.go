@@ -21,6 +21,9 @@ package dbschema
 //     incremental_vacuum. Only takes effect on a database created with it.
 //   - _foreign_keys=on — the schema relies on FK enforcement.
 //   - _busy_timeout=5000 — writers serialise behind the reader.
+//   - _txlock=immediate: a transaction takes the write lock at BEGIN. SQLite
+//     does not wait for busy_timeout when a transaction that started with a
+//     read turns to writing while another process writes; it fails at once.
 //   - _cache_size=-2000 — 2000 KiB of page cache per connection. This is
 //     SQLite's own default, pinned so it cannot drift: the page cache is a C
 //     allocation and therefore sits outside GOMEMLIMIT.
@@ -31,5 +34,6 @@ func WriterDSN(path string) string {
 		"&_auto_vacuum=incremental" +
 		"&_foreign_keys=on" +
 		"&_busy_timeout=5000" +
+		"&_txlock=immediate" +
 		"&_cache_size=-2000"
 }

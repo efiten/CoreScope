@@ -38,7 +38,7 @@ func (s *Store) preserveLegacyAdvertObservation(txID, observerIdx int64, path st
 		return nil
 	}
 	var raw sql.NullString
-	err := s.stmtGetLegacyAdvertObservation.QueryRow(txID, observerIdx, path, direction).Scan(&raw)
+	err := s.stmt(s.stmtGetLegacyAdvertObservation).QueryRow(txID, observerIdx, path, direction).Scan(&raw)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -46,7 +46,7 @@ func (s *Store) preserveLegacyAdvertObservation(txID, observerIdx int64, path st
 		return err
 	}
 	if bit := packetpath.AdvertRouteEvidence(raw.String); bit != 0 {
-		_, err = s.stmtInsertAdvertEvidence.Exec(txID, bit, txID, bit)
+		_, err = s.stmt(s.stmtInsertAdvertEvidence).Exec(txID, bit, txID, bit)
 	}
 	return err
 }

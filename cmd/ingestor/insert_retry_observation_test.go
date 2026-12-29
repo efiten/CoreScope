@@ -44,9 +44,20 @@ func failingStmt(t *testing.T, err error) *sql.Stmt {
 // and returns the function that puts the real statement back.
 func breakObservationInsert(t *testing.T, s *Store, err error) (restore func()) {
 	t.Helper()
-	real := s.stmtInsertObservation
-	s.stmtInsertObservation = failingStmt(t, err)
-	restore = func() { s.stmtInsertObservation = real }
+	return breakStmt(t, s, s.stmtInsertObservation, err)
+}
+
+// breakStmt makes one of the store's packet statements fail with err.
+func breakStmt(t *testing.T, s *Store, broken *sql.Stmt, err error) (restore func()) {
+	t.Helper()
+	fake := failingStmt(t, err)
+	s.stmtHook = func(st *sql.Stmt) *sql.Stmt {
+		if st == broken {
+			return fake
+		}
+		return nil
+	}
+	restore = func() { s.stmtHook = nil }
 	t.Cleanup(restore)
 	return restore
 }
@@ -118,9 +129,9 @@ func TestInsertRetryHoldsAfterTransientObservationFailure(t *testing.T) {
 	})
 }
 
-// A hold that gives up after the transmission row was created still reports
-// it as new: the row exists, and only this call can say so.
-func TestInsertRetryKeepsIsNewWhenTheHoldGivesUp(t *testing.T) {
+// A hold that gives up leaves nothing of the packet and does not report it as
+// new: the transmission is rolled back with the observation that failed.
+func TestInsertRetryStoresNothingWhenTheHoldGivesUp(t *testing.T) {
 	onBothStores(t, func(t *testing.T, s *Store) {
 		breakObservationInsert(t, s, io.ErrUnexpectedEOF)
 		clock := &fakeRetryClock{at: time.Unix(1700000000, 0)}
@@ -129,14 +140,14 @@ func TestInsertRetryKeepsIsNewWhenTheHoldGivesUp(t *testing.T) {
 		if !errors.Is(err, errInsertGaveUp) || !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("err = %v, want errInsertGaveUp wrapping the observation error", err)
 		}
-		if !isNew {
-			t.Error("isNew = false, want true: the first attempt created the transmission")
+		if isNew {
+			t.Error("isNew = true, want false: no attempt stored the transmission")
 		}
 		if clock.slept() != dbx.ConnectWait || s.Stats.InsertRetryGiveUps.Load() != 1 {
 			t.Errorf("held for %s with %d give-ups, want %s and 1", clock.slept(), s.Stats.InsertRetryGiveUps.Load(), dbx.ConnectWait)
 		}
-		if tx, obs := countPacketRows(t, s); tx != 1 || obs != 0 {
-			t.Errorf("transmissions=%d observations=%d, want 1 and 0", tx, obs)
+		if tx, obs := countPacketRows(t, s); tx != 0 || obs != 0 {
+			t.Errorf("transmissions=%d observations=%d, want 0 and 0", tx, obs)
 		}
 	})
 }
@@ -259,10 +270,7 @@ func TestInsertRetryHoldsAfterTransientObserverLookupFailure(t *testing.T) {
 		if err := s.UpsertObserverAt("obs-lookup", "Lookup", "", nil, ""); err != nil {
 			t.Fatal(err)
 		}
-		real := s.stmtGetObserverIdx
-		s.stmtGetObserverIdx = failingStmt(t, io.ErrUnexpectedEOF)
-		restore := func() { s.stmtGetObserverIdx = real }
-		t.Cleanup(restore)
+		restore := breakStmt(t, s, s.stmtGetObserverIdx, io.ErrUnexpectedEOF)
 		clock := &fakeRetryClock{at: time.Unix(1700000000, 0)}
 
 		pkt := observationRetryPacket()
