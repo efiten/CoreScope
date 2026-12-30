@@ -59,6 +59,7 @@ async function openPage({ region = '', area = '', hold = null } = {}) {
     URLSearchParams, addEventListener() {}, dispatchEvent() {},
     fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
   };
+  ctx.locodeAttr = () => ''; // fork-only helper of locode.js
   vm.createContext(ctx);
   loadApiBase(ctx);
   const load = (file) => {
