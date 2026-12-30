@@ -20,16 +20,21 @@ package main
 // #1975 come from a 1179-repeater instance.
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -379,57 +384,99 @@ func scopeAuditPrefixIndex(targets []string) map[int]map[string][]string {
 // GET /api/scope-audit. Unlike scopeConformanceQuery (one EXISTS-correlated
 // call per pubkey — fine for one node, but 37+ repeater-sized loop of them
 // would each re-scan the same first_seen index range), this scans the
-// FLOOD-family window exactly once and returns every forwarder hop found.
+// FLOOD-family window exactly once and returns every path found in it.
 //
-// "Every forwarder hop" means every hop of the path, not only path[last] —
-// see scopeConformanceQuery's doc comment for why, and note that this query
-// returns one ROW PER HOP, so a single transmission now yields as many rows as
-// it has hops (mean 7.08 on the live network). ScopeAuditForwarding's
-// "<target>|<txID>" de-duplication is what keeps that from counting a
-// transmission twice for one target, and it is now load-bearing rather than
-// belt-and-braces: one path can carry the same target on several hops.
-// It applies the SAME three conditions scopeConformanceQuery does —
-// minForwarderHopHexLen, scopeConformanceForwarderRouteTypesSQL, and the
-// explicit json_valid guard against a single malformed path_json row
-// erroring the whole query — but does not join against any target list:
-// attribution to a specific declared target happens in Go
-// (ScopeAuditForwarding), against the small in-memory prefix index built by
-// scopeAuditPrefixIndex, so the SQL cost stays O(rows in window) regardless
-// of len(targets).
+// It returns one row per observation; appendUsableHops splits the path in Go.
+// Unnesting in SQL (json_each, jsonb_array_elements_text) sent one row per hop.
+// Every hop counts, not only path[last]: see scopeConformanceQuery's doc
+// comment for why. A transmission therefore yields many hops, and one path can
+// carry the same target on several of them: ScopeAuditForwarding's
+// (target, transmission) de-duplication is what keeps that from counting twice.
+//
+// It applies the same route types scopeConformanceQuery does; the hop length
+// floor and the check for a malformed path_json are in appendUsableHops. It does
+// not join against any target list: attribution to a specific declared target
+// happens in Go (ScopeAuditForwarding), against the small in-memory prefix
+// index built by scopeAuditPrefixIndex, so the SQL cost stays O(rows in window)
+// regardless of len(targets).
 //
 // An observer's TX copies count too: a flood starts with no hops and a node
 // adds its own hash only when it forwards (firmware Mesh::sendFlood and
 // Mesh::routeRecvPacket), so every hop in a TX path transmitted the packet.
-//
-// The Postgres form is the same single pass. IS JSON ARRAY is the
-// json_valid + json_array_length > 0 guard in one: an invalid, scalar or
-// object path_json unnests to no rows, as an empty array does, and the CASE
-// guarantees the jsonb cast only ever sees valid JSON. jsonb_array_elements_text
-// yields a string element unquoted and unescaped, as je.value does, and a JSON
-// null as SQL NULL, which the LENGTH floor drops on both backends.
-func (db *DB) scopeAuditForwarderScanQuery() string {
-	return db.sqlFor(`
-	SELECT t.id, je.value
+var scopeAuditForwarderScanQuery = `
+	SELECT t.id, o.path_json
 	FROM transmissions t
 	JOIN observations o ON o.transmission_id = t.id
-	JOIN json_each(o.path_json) je
 	WHERE t.first_seen >= ?
-	  AND `+scopeConformanceForwarderRouteTypesSQL+`
-	  AND o.path_json IS NOT NULL
-	  AND json_valid(o.path_json)
-	  AND json_array_length(o.path_json) > 0
-	  AND LENGTH(je.value) >= `+fmt.Sprint(minForwarderHopHexLen)+`
-`, `
-	SELECT t.id, je.value
-	FROM transmissions t
-	JOIN observations o ON o.transmission_id = t.id
-	CROSS JOIN LATERAL jsonb_array_elements_text(
-		CASE WHEN o.path_json IS JSON ARRAY THEN o.path_json::jsonb ELSE '[]'::jsonb END) AS je(value)
-	WHERE t.first_seen >= ?
-	  AND `+scopeConformanceForwarderRouteTypesSQL+`
-	  AND o.path_json IS NOT NULL
-	  AND LENGTH(je.value) >= `+fmt.Sprint(minForwarderHopHexLen)+`
-`)
+	  AND ` + scopeConformanceForwarderRouteTypesSQL + `
+	  AND o.path_json <> '[]'
+`
+
+// appendUsableHops appends the hops of a path_json value that have at least
+// minForwarderHopHexLen characters. A value that is not a JSON array has none.
+// The hops of a plain list point into path.
+func appendUsableHops(hops [][]byte, path []byte) [][]byte {
+	start, end := len(hops), len(path)-1
+	if end < 1 || path[0] != '[' || path[end] != ']' {
+		return appendUsableJSONHops(hops, path)
+	}
+	for i := 1; i < end && path[i] == '"'; {
+		j := i + 1
+		for j < end && isHexDigit(path[j]) {
+			j++
+		}
+		if j == end || path[j] != '"' {
+			break
+		}
+		if j-i-1 >= minForwarderHopHexLen {
+			hops = append(hops, path[i+1:j])
+		}
+		if j+1 == end {
+			return hops
+		}
+		if path[j+1] != ',' {
+			break
+		}
+		i = j + 2
+	}
+	return appendUsableJSONHops(hops[:start], path)
+}
+
+func isHexDigit(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+// appendUsableJSONHops is appendUsableHops for anything but the plain list of hex
+// strings the ingestor writes: spaces, escapes, other elements, invalid JSON.
+// null, true and false are no hops; any other element is taken as its text.
+func appendUsableJSONHops(hops [][]byte, path []byte) [][]byte {
+	var elems []json.RawMessage
+	if json.Unmarshal(path, &elems) != nil {
+		return hops
+	}
+	for _, e := range elems {
+		var hop []byte
+		switch e[0] {
+		case 'n', 't', 'f':
+			continue
+		case '"':
+			var str string
+			if json.Unmarshal(e, &str) != nil {
+				continue
+			}
+			hop = []byte(str)
+		default:
+			var b bytes.Buffer
+			if json.Compact(&b, e) != nil {
+				continue
+			}
+			hop = b.Bytes()
+		}
+		if utf8.RuneCount(hop) >= minForwarderHopHexLen {
+			hops = append(hops, hop)
+		}
+	}
+	return hops
 }
 
 // observerRegionClause returns the condition that limits a query over
@@ -494,8 +541,9 @@ func (db *DB) observerRegionClause(q interface {
 // same database and was rejected: a first-4-hex prefix filter against the
 // declared targets takes 20.9s (and needs lower() on both sides, because 80%
 // of stored hops are uppercase), GROUP BY t.id, hop takes 38.0s, and
-// SELECT DISTINCT t.id, path_json takes 17.7s. The 3.47M rows are inherent:
-// 1,368,761 observations carrying a path, ~2.5 usable hops each.
+// SELECT DISTINCT t.id, path_json takes 17.7s. The hops are inherent, 1,368,761
+// observations with a path and ~2.5 usable hops each; a row for each is not:
+// the scan now returns the paths and Go splits them.
 
 // ScopeAuditForwarding runs scopeAuditForwarderScanQuery once for the whole
 // window and attributes every forwarder hop it finds to targets, by the same
@@ -535,8 +583,9 @@ func (db *DB) observerRegionClause(q interface {
 // same database and was rejected: a first-4-hex prefix filter against the
 // declared targets takes 20.9s (and needs lower() on both sides, because 80%
 // of stored hops are uppercase), GROUP BY t.id, hop takes 38.0s, and
-// SELECT DISTINCT t.id, path_json takes 17.7s. The 3.47M rows are inherent:
-// 1,368,761 observations carrying a path, ~2.5 usable hops each.
+// SELECT DISTINCT t.id, path_json takes 17.7s. The hops are inherent, 1,368,761
+// observations with a path and ~2.5 usable hops each; a row for each is not:
+// the scan now returns the paths and Go splits them.
 var scopeAuditWindowMetaQuery = `
 	SELECT t.id, t.scope_name, t.first_seen
 	FROM transmissions t
@@ -702,7 +751,7 @@ func (s *PacketStore) ScopeAuditForwardingHeardIn(sinceISO string, targets []str
 	if err != nil {
 		return nil, nil, fmt.Errorf("scope audit region observers: %w", err)
 	}
-	rows, err := tx.Query(s.db.scopeAuditForwarderScanQuery()+observerClause, append([]interface{}{sinceISO}, observerArgs...)...)
+	rows, err := tx.Query(scopeAuditForwarderScanQuery+observerClause, append([]interface{}{sinceISO}, observerArgs...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("scope audit forwarder scan: %w", err)
 	}
@@ -727,15 +776,19 @@ func (s *PacketStore) ScopeAuditForwardingHeardIn(sinceISO string, targets []str
 	// ToLower makes is paid millions of times to answer "no". byLen's keys are
 	// lowercase, and a map index expression on string(bytes) does not allocate.
 	var hopBuf [64]byte
-	// lastTxID skips the meta lookup on consecutive hop rows of the same
-	// transmission: one int compare per hop row, one map lookup per change of
+	// lastTxID skips the meta lookup on consecutive rows of the same
+	// transmission: one int compare per row, one map lookup per change of
 	// transmission.
 	lastTxID := int64(-1)
+	var hops [][]byte // of one row
 	for rows.Next() {
 		var txID int64
-		var hopRaw sql.RawBytes
-		if err := rows.Scan(&txID, &hopRaw); err != nil {
+		var path sql.RawBytes
+		if err := rows.Scan(&txID, &path); err != nil {
 			return nil, nil, fmt.Errorf("scope audit forwarder scan scan: %w", err)
+		}
+		if hops = appendUsableHops(hops[:0], path); len(hops) == 0 {
+			continue
 		}
 		if txID != lastTxID {
 			lastTxID = txID
@@ -744,87 +797,102 @@ func (s *PacketStore) ScopeAuditForwardingHeardIn(sinceISO string, targets []str
 				windowScopes[normScope(m.scopeName.String)]++
 			}
 		}
-		n := len(hopRaw)
-		if n > len(hopBuf) {
-			// Longer than a full pubkey: cannot be any target's prefix. The
-			// SQL floor guards the short end, this guards the long one.
-			continue
-		}
-		for i := 0; i < n; i++ {
-			c := hopRaw[i]
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
+		for _, hop := range hops {
+			n := len(hop)
+			if n > len(hopBuf) {
+				// Longer than a full pubkey: cannot be any target's prefix.
+				continue
 			}
-			hopBuf[i] = c
-		}
-		candidates := byLen[n][string(hopBuf[:n])]
-		if len(candidates) == 0 {
-			continue
-		}
+			for i := 0; i < n; i++ {
+				c := hop[i]
+				if 'A' <= c && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				hopBuf[i] = c
+			}
+			candidates := byLen[n][string(hopBuf[:n])]
+			if len(candidates) == 0 {
+				continue
+			}
 
-		if len(candidates) > 1 {
+			if len(candidates) > 1 {
+				for _, target := range candidates {
+					key := scopeAuditSeenKey{target: target, txID: txID}
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					getAgg(target).ambiguousHops++
+				}
+				continue
+			}
+			txMeta, ok := meta[txID]
+			if !ok {
+				// Impossible while both queries share one snapshot and one WHERE
+				// clause; treated as "nothing to attribute" rather than silently
+				// counted as unscoped, which is what a zero-valued meta would do.
+				continue
+			}
+			scopeName, firstSeen := txMeta.scopeName, txMeta.firstSeen
 			for _, target := range candidates {
 				key := scopeAuditSeenKey{target: target, txID: txID}
 				if seen[key] {
 					continue
 				}
 				seen[key] = true
-				getAgg(target).ambiguousHops++
-			}
-			continue
-		}
-		txMeta, ok := meta[txID]
-		if !ok {
-			// Impossible while both queries share one snapshot and one WHERE
-			// clause; treated as "nothing to attribute" rather than silently
-			// counted as unscoped, which is what a zero-valued meta would do.
-			continue
-		}
-		scopeName, firstSeen := txMeta.scopeName, txMeta.firstSeen
-		for _, target := range candidates {
-			key := scopeAuditSeenKey{target: target, txID: txID}
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
 
-			agg := getAgg(target)
-			if !scopeName.Valid {
-				agg.unscopedPackets++
-				continue
-			}
-			if scopeName.String == "" {
-				// Unmatched: transport-scoped, but no configured region key
-				// matched code1. Still not part of the declared/observed
-				// comparison — it names no region, so it can never satisfy a
-				// declaration — but it is the evidence that a notObserved
-				// finding on this row may be a gap in this instance's
-				// hashRegions rather than in the repeater's forwarding.
-				agg.unmatchedPackets++
-				if len(agg.unmatchedTxIDs) < scopeVerifyMaxPacketsPerTarget {
-					agg.unmatchedTxIDs = append(agg.unmatchedTxIDs, txID)
+				agg := getAgg(target)
+				if !scopeName.Valid {
+					agg.unscopedPackets++
+					continue
 				}
-				continue
-			}
-			name := normScope(scopeName.String)
-			so, ok := agg.scopes[name]
-			if !ok {
-				so = &ScopeObservation{Scope: name, FirstSeen: firstSeen, LastSeen: firstSeen}
-				agg.scopes[name] = so
-			}
-			so.Packets++
-			if firstSeen < so.FirstSeen {
-				so.FirstSeen = firstSeen
-			}
-			if firstSeen > so.LastSeen {
-				so.LastSeen = firstSeen
+				if scopeName.String == "" {
+					// Unmatched: transport-scoped, but no configured region key
+					// matched code1. Still not part of the declared/observed
+					// comparison — it names no region, so it can never satisfy a
+					// declaration — but it is the evidence that a notObserved
+					// finding on this row may be a gap in this instance's
+					// hashRegions rather than in the repeater's forwarding.
+					agg.unmatchedPackets++
+					agg.unmatchedTxIDs = append(agg.unmatchedTxIDs, txID)
+					if len(agg.unmatchedTxIDs) >= 2*scopeVerifyMaxPacketsPerTarget {
+						agg.unmatchedTxIDs = firstUnmatched(agg.unmatchedTxIDs, meta)
+					}
+					continue
+				}
+				name := normScope(scopeName.String)
+				so, ok := agg.scopes[name]
+				if !ok {
+					so = &ScopeObservation{Scope: name, FirstSeen: firstSeen, LastSeen: firstSeen}
+					agg.scopes[name] = so
+				}
+				so.Packets++
+				if firstSeen < so.FirstSeen {
+					so.FirstSeen = firstSeen
+				}
+				if firstSeen > so.LastSeen {
+					so.LastSeen = firstSeen
+				}
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("scope audit forwarder scan rows: %w", err)
 	}
+	for _, agg := range result {
+		agg.unmatchedTxIDs = firstUnmatched(agg.unmatchedTxIDs, meta)
+	}
 	return result, windowScopes, nil
+}
+
+// firstUnmatched keeps the scopeVerifyMaxPacketsPerTarget oldest of ids. The
+// scan has no order of its own: SQLite happens to read the window oldest first,
+// Postgres does not.
+func firstUnmatched(ids []int64, meta map[int64]scopeAuditTxMeta) []int64 {
+	slices.SortFunc(ids, func(a, b int64) int {
+		return cmp.Or(strings.Compare(meta[a].firstSeen, meta[b].firstSeen), cmp.Compare(a, b))
+	})
+	return ids[:min(len(ids), scopeVerifyMaxPacketsPerTarget)]
 }
 
 // Scope audit configuration-state values — see ScopeAuditRow.ConfigState and

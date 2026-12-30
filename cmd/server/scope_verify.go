@@ -153,9 +153,9 @@ type unmatchedTransmissionRow struct {
 // unmatchedTransmissionsInWindow is the SECOND, narrow query behind the audit -
 // deliberately not a widening of scopeAuditForwarderScanQuery.
 //
-// That scan returns one row per hop per flood packet: on a 2,000-packet sample
-// after M0 that is 19,049 rows, and carrying raw_hex on every one of them would
-// load the hot path to serve a few hundred packets. This selects only the
+// That scan returns one row per observation of a flood packet, and carrying
+// raw_hex on every one of them would load the hot path to serve a few hundred
+// packets. This selects only the
 // transmissions that are actually candidates - an empty scope_name inside the
 // window, ~400 over 7 days on the reference deployment - and the main scan is
 // left exactly as it is.
