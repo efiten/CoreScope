@@ -73,6 +73,10 @@
   // point MeshConfigReady has resolved window.MC_CLIENT_RX_COVERAGE.
   var COVERAGE_ROUTE = { route: 'rx-coverage', hash: '#/rx-coverage', label: 'Coverage', ph: 'broadcast' };
 
+  // The page about API keys, only with config `userManagement.apiAccess`.
+  // !! Keep in sync with public/bottom-nav.js moreRoutes(); roles.js adds the top-nav link.
+  var API_ROUTE = { route: 'api-terms', hash: '#/api-terms', label: 'API', ph: 'key' };
+
   // Optional user management (config `userManagement.enabled`): the top-nav
   // account control is hidden on touch layouts, so the entry lives here too.
   // !! Keep in sync with public/bottom-nav.js accountRoute().
@@ -88,6 +92,7 @@
       var after = out.findIndex(function (r) { return r.route === 'analytics'; }) + 1;
       out.splice(after, 0, COVERAGE_ROUTE);
     }
+    if (window.MC_USER_MGMT && window.MC_USER_MGMT.apiAccess) out.push(API_ROUTE);
     if (window.MC_USER_MGMT) out.push(accountRoute());
     return out;
   }

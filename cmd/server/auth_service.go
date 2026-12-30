@@ -48,6 +48,9 @@ type authService struct {
 	relayDelivery   relayDeliveryState
 	relayEnrollment relayEnrollmentFlow
 
+	// access is nil unless apiAccess.mode is observe or enforce.
+	access *apiAccess
+
 	// obsIdx answers the broker hooks; nil unless observerLogins.enabled
 	// (or when its load failed, see newAuthService).
 	obsIdx  *observerLoginIndex
@@ -60,7 +63,7 @@ type authService struct {
 	warnIndistinct sync.Once
 	stop           chan struct{}
 	stopOnce       sync.Once
-	wg             sync.WaitGroup // the janitor and the notifier
+	wg             sync.WaitGroup // the janitor, the notifier and the API usage loop
 	auditWG        sync.WaitGroup // in-flight auditAsync writes
 }
 
@@ -101,6 +104,10 @@ func newAuthService(set *userMgmtSettings, st *users.Store, m mailer.Mailer) *au
 // NewServer and before RegisterRoutes. measurementDBPath is passed to
 // users.Open as a forbidden path, so users.db can never be the analyzer DB.
 func (s *Server) initUserManagement(measurementDBPath string) error {
+	access, err := resolveAPIAccess(s.cfg.APIAccess, s.cfg.UserManagementEnabled(), os.ReadFile)
+	if err != nil {
+		return err
+	}
 	if !s.cfg.UserManagementEnabled() {
 		if s.cfg.ClientRxRequireLinkedCompanionSet() {
 			log.Printf("[users] clientRxCoverage.requireLinkedCompanion is set but userManagement is off: the setting is ignored")
@@ -115,6 +122,19 @@ func (s *Server) initUserManagement(measurementDBPath string) error {
 	if err != nil {
 		return err
 	}
+	var running *apiAccess
+	if access != nil {
+		passKey, err := st.ServerSecret("visitor-pass")
+		if err == nil {
+			running = newAPIAccess(st, access, passKey)
+			running.hub = s.hub
+			err = running.start()
+		}
+		if err != nil {
+			st.Close()
+			return err
+		}
+	}
 	var m mailer.Mailer
 	switch set.provider {
 	case "fake":
@@ -127,6 +147,10 @@ func (s *Server) initUserManagement(measurementDBPath string) error {
 		m = mailer.NewBrevo(set.brevoAPIKey, set.fromEmail, set.fromName)
 	}
 	s.auth = newAuthService(set, st, m)
+	s.auth.access = running
+	if access != nil {
+		log.Printf("[api-access] mode %s", access.mode)
+	}
 	s.auth.restoreAndPrunePushState(s.cfg.UserManagement.Notifications)
 	s.auth.restoreRelayLifecycle()
 	s.auth.logStartup()
@@ -142,6 +166,13 @@ func (s *Server) initUserManagement(measurementDBPath string) error {
 		defer s.auth.wg.Done()
 		s.auth.janitor(time.Hour)
 	}()
+	if running != nil {
+		s.auth.wg.Add(1)
+		go func() {
+			defer s.auth.wg.Done()
+			running.loop(s.auth.stop)
+		}()
+	}
 	if set.notify.enabled {
 		s.auth.notify = newNotifier(s.auth, serverNotifySource{s: s}, time.Now)
 		s.auth.wg.Add(1)
@@ -156,19 +187,32 @@ func (s *Server) initUserManagement(measurementDBPath string) error {
 	return nil
 }
 
-// closeUserManagement stops the janitor and closes users.db. Safe when off.
+// closeUserManagement stops the background work, stores the last API usage
+// and closes users.db. Safe when off.
 func (s *Server) closeUserManagement() {
 	if s.auth == nil {
 		return
 	}
 	s.auth.stopOnce.Do(func() {
 		close(s.auth.stop)
+		s.auth.storeAPIUsage() // before the waits: a running mail can take longer than the process gets
 		s.auth.wg.Wait()
 		s.auth.waitAudits()
+		s.auth.storeAPIUsage()
 		if err := s.auth.st.Close(); err != nil {
 			log.Printf("[users] close: %v", err)
 		}
 	})
+}
+
+// storeAPIUsage writes the API usage at shutdown. No-op with apiAccess off.
+func (a *authService) storeAPIUsage() {
+	if a.access == nil {
+		return
+	}
+	if err := a.access.flush(); err != nil {
+		log.Printf("[api-access] at shutdown: %v", err)
+	}
 }
 
 // deliveryStatus reports whether the provider can tell what became of a mail
@@ -251,12 +295,22 @@ func (a *authService) prune() {
 	if _, err := a.st.PruneProposals(proposalRetention); err != nil {
 		log.Printf("[users] prune proposals: %v", err)
 	}
+	// Also with apiAccess off: it may have been on before.
+	if err := a.st.PruneAPIUsage(time.Now()); err != nil {
+		log.Printf("[users] prune API usage: %v", err)
+	}
 	a.login.gc()
 	a.signup.gc()
 	a.hook.gc()
 	a.settingsPut.gc()
 	a.companion.gc()
 	a.repeater.gc()
+	if a.access != nil {
+		a.access.mint.gc()
+		a.access.keyRequests.gc()
+		a.access.visitorMinute.gc()
+		a.access.accountMinute.gc()
+	}
 }
 
 func (a *authService) isConfigAdmin(email string) bool { return a.set.adminEmails[email] }

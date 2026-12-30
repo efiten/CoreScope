@@ -11,15 +11,25 @@
   var cache = null;           // { at, promise }
 
   // load returns { nodes, method }; an older server without the route, or a
-  // failed request, yields an empty list so callers never break on it.
+  // failed request, yields an empty list so callers never break on it. A good
+  // answer and a 404 (the feature is off) are kept; after any other failure
+  // the next caller asks again.
   function load() {
     if (cache && Date.now() - cache.at < TTL_MS) return cache.promise;
-    var p = CSApi.fetch('/api/nodes/reported')
-      .then(function (r) { return r.ok ? r.json() : { nodes: [] }; })
+    var entry = { at: Date.now() };
+    entry.promise = CSApi.fetch('/api/nodes/reported')
+      .then(function (r) {
+        if (r.status === 404) return null;
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
       .then(function (j) { return { nodes: (j && j.nodes) || [], method: (j && j.method) || null }; })
-      .catch(function () { return { nodes: [], method: null }; });
-    cache = { at: Date.now(), promise: p };
-    return p;
+      .catch(function () {
+        if (cache === entry) cache = null;
+        return { nodes: [], method: null };
+      });
+    cache = entry;
+    return entry.promise;
   }
 
   // matches: name contains q (any case) or pubkey starts with q.

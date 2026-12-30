@@ -80,6 +80,10 @@ func Open(path string, forbidden ...string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.migrateList("api_access_schema", apiMigrations); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 

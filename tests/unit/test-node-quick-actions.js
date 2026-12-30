@@ -118,7 +118,7 @@ test('hostile identifiers remain one encoded node parameter', () => {
   const routeTitleCalls = [];
   ctx.setRouteTitle = (...args) => routeTitleCalls.push(args);
   ctx.innerWidth = 820;
-  ctx.document = { getElementById() { return null; }, querySelector() { return null; } };
+  ctx.document = { getElementById() { return null; }, querySelector() { return null; }, removeEventListener() {} };
   ctx.history = { replaceState(_state, _title, hash) { ctx.location.hash = hash; } };
   ctx.CLIENT_TTL = {};
   ctx.api = async () => ({ node: { public_key: key, role: 'companion' } });

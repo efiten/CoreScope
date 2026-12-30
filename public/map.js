@@ -673,11 +673,14 @@
     // Init Leaflet — restore saved position or use configurable defaults (#115)
     let defaultCenter = [37.6, -122.1];
     let defaultZoom = 9;
+    let fallbackView = false; // a refusal hid the server's default: do not save this view
     try {
-      const mapCfg = await (await CSApi.fetch('/api/config/map')).json();
+      const mapRes = await CSApi.fetch('/api/config/map');
+      if (mapRes.status === 401 || mapRes.status === 429) fallbackView = true;
+      const mapCfg = await mapRes.json();
       if (Array.isArray(mapCfg.center) && mapCfg.center.length === 2) defaultCenter = mapCfg.center;
       if (typeof mapCfg.zoom === 'number') defaultZoom = mapCfg.zoom;
-    } catch {}
+    } catch (e) { if (e && e.code === 'daily_limit') fallbackView = true; }
     if (gen !== pageGen) return;
     let initCenter = defaultCenter;
     let initZoom = defaultZoom;
@@ -688,6 +691,7 @@
     if (vp) {
       initCenter = [vp.lat, vp.lon];
       initZoom = vp.zoom;
+      fallbackView = false;
     } else {
       const savedView = localStorage.getItem('map-view');
       if (savedView) {
@@ -701,6 +705,7 @@
             if (saved) {
               initCenter = [saved.lat, saved.lon];
               initZoom = saved.zoom;
+              fallbackView = false;
             }
           }
         } catch {}
@@ -739,7 +744,7 @@
     // Save position on move
     map.on('moveend', () => {
       const c = map.getCenter().wrap();
-      localStorage.setItem('map-view', JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom() }));
+      if (!fallbackView) localStorage.setItem('map-view', JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom() }));
       userHasMoved = true;
     });
 

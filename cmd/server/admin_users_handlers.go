@@ -202,6 +202,7 @@ func (s *Server) handleAdminDisable(w http.ResponseWriter, r *http.Request, acto
 	if s.auth.obsIdx != nil {
 		s.auth.obsIdx.setDisabled(t.ID, true)
 	}
+	s.auth.access.accountChanged(t.ID)
 	s.auth.audit(idPtr(actor.ID), "user.disable", idPtr(t.ID), nil)
 	s.writeAdminRow(w, t.ID)
 }
@@ -222,6 +223,7 @@ func (s *Server) handleAdminEnable(w http.ResponseWriter, r *http.Request, actor
 	if s.auth.obsIdx != nil {
 		s.auth.obsIdx.setDisabled(t.ID, false)
 	}
+	s.auth.access.accountChanged(t.ID)
 	s.auth.audit(idPtr(actor.ID), "user.enable", idPtr(t.ID), nil)
 	s.writeAdminRow(w, t.ID)
 }
@@ -238,6 +240,7 @@ func (s *Server) handleAdminDelete(w http.ResponseWriter, r *http.Request, actor
 	if s.auth.obsIdx != nil {
 		s.auth.obsIdx.removeUser(t.ID)
 	}
+	s.auth.access.accountChanged(t.ID)
 	s.auth.audit(idPtr(actor.ID), "user.delete", idPtr(t.ID), nil)
 	writeJSON(w, okResponse{OK: true})
 }

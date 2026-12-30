@@ -5039,7 +5039,9 @@ function destroy() { _subpathGen++; removeSubpathMap(); _stopRolesRefresh(); _st
     el.innerHTML = '<div class="text-center text-muted" style="padding:40px">Loading clock health data…</div>';
     try {
       const aqs = AreaFilter.areaQueryString();
-      var data = await (await CSApi.fetch('/api/nodes/clock-skew' + (aqs ? '?' + aqs.slice(1) : ''))).json();
+      var res = await CSApi.fetch('/api/nodes/clock-skew' + (aqs ? '?' + aqs.slice(1) : ''));
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      var data = await res.json();
       if (!Array.isArray(data) || !data.length) {
         el.innerHTML = '<div class="text-center text-muted" style="padding:40px">No clock skew data available. Nodes need recent adverts for clock analysis.</div>';
         return;

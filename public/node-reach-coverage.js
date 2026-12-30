@@ -42,7 +42,10 @@
       var b = map.getBounds();
       var bbox = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()].join(',');
       var url = '/api/nodes/' + encodeURIComponent(pubkey) + '/rx-coverage?bbox=' + bbox + '&z=' + map.getZoom() + '&days=' + days;
-      CSApi.fetch(url).then(function (r) { return r.json(); }).then(function (fc) {
+      CSApi.fetch(url).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).then(function (fc) {
         group.clearLayers();
         (fc.features || []).forEach(function (f) {
           var ring = (f.geometry.coordinates[0] || []).map(function (c) { return [c[1], c[0]]; }); // [lon,lat]→[lat,lon]
@@ -53,7 +56,7 @@
               (f.properties.best_snr != null ? ' · best SNR ' + f.properties.best_snr : ' · no signal'));
         });
       }).catch(function (e) {
-        // Leave the layer empty on error; never crash the reach page.
+        // Keep what the layer shows on error; never crash the reach page.
         console.warn('node-reach-coverage: coverage fetch failed', e);
       });
     }

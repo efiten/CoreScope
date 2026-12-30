@@ -700,6 +700,20 @@
     });
   };
 
+  // addNavLink puts the top-nav link of an optional page after the link of
+  // another route.
+  function addNavLink(after, route, icon, label, active) {
+    var anchor = document.querySelector('.nav-links [data-route="' + after + '"]');
+    if (!anchor || document.querySelector('.nav-links [data-route="' + route + '"]')) return;
+    var a = document.createElement('a');
+    a.href = '#/' + route;
+    a.className = 'nav-link' + (active ? ' active' : '');
+    a.setAttribute('data-route', route);
+    a.innerHTML = '<svg class="ph-icon" aria-hidden="true" focusable="false"><use href="/icons/phosphor-sprite.svg#ph-' + icon + '"></use></svg> ' + label;
+    anchor.insertAdjacentElement('afterend', a);
+    window.dispatchEvent(new Event('resize')); // app.js fits the nav again
+  }
+
   // ─── Fetch server overrides ───
   window.MeshConfigReady = CSApi.fetch('/api/config/client').then(function (r) { return r.json(); }).then(function (cfg) {
     if (window.LocationPrivacy) window.LocationPrivacy.fromClientConfig(cfg);
@@ -710,18 +724,7 @@
     // Coverage is opt-in: the nav link is NOT in static HTML (so the default-off
     // nav matches upstream and the nav-overflow tests). Inject it after Analytics
     // only when enabled, then nudge applyNavPriority (it re-runs on 'resize').
-    if (window.MC_CLIENT_RX_COVERAGE && !document.querySelector('.nav-links [data-route="rx-coverage"]')) {
-      var navAnchor = document.querySelector('.nav-links [data-route="analytics"]');
-      if (navAnchor) {
-        var covLink = document.createElement('a');
-        covLink.href = '#/rx-coverage';
-        covLink.className = 'nav-link';
-        covLink.setAttribute('data-route', 'rx-coverage');
-        covLink.innerHTML = '<svg class="ph-icon" aria-hidden="true" focusable="false"><use href="/icons/phosphor-sprite.svg#ph-broadcast"></use></svg> Coverage';
-        navAnchor.insertAdjacentElement('afterend', covLink);
-        window.dispatchEvent(new Event('resize'));
-      }
-    }
+    if (window.MC_CLIENT_RX_COVERAGE) addNavLink('analytics', 'rx-coverage', 'broadcast', 'Coverage');
     if (cfg.roles) {
       if (cfg.roles.colors) {
         // #1407 — ROLE_COLORS is now a live getter; merge into the override map.
@@ -797,9 +800,13 @@
     // An anonymous static build (CSApi.anonymous) sends no cookies, so it
     // cannot log anyone in: every account feature stays off there, and
     // MC_ACCOUNTS_ON_CLASSIC tells the nav to link to classic instead.
-    var userMgmt = (cfg.userManagement && cfg.userManagement.enabled) ? { enabled: true, channelProposals: !!cfg.userManagement.channelProposals, notifications: !!cfg.userManagement.notifications, observerLogins: !!cfg.userManagement.observerLogins } : null;
+    var userMgmt = (cfg.userManagement && cfg.userManagement.enabled) ? { enabled: true, channelProposals: !!cfg.userManagement.channelProposals, notifications: !!cfg.userManagement.notifications, observerLogins: !!cfg.userManagement.observerLogins, apiAccess: cfg.userManagement.apiAccess || '' } : null;
     window.MC_USER_MGMT = CSApi.anonymous ? null : userMgmt;
     window.MC_ACCOUNTS_ON_CLASSIC = !!(CSApi.anonymous && userMgmt);
+    if (window.MC_USER_MGMT && window.MC_USER_MGMT.apiAccess) {
+      // The router may have run before the link was there.
+      addNavLink('audio-lab', 'api-terms', 'key', 'API', location.hash.split('?')[0] === '#/api-terms');
+    }
     // Radio line-of-sight on the map route view: present only when the
     // server enables los (route-los.js stays inert while this is null).
     window.MC_LOS_CFG = (cfg.los && typeof cfg.los === 'object') ? cfg.los : null;

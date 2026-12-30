@@ -404,7 +404,7 @@ func main() {
 	absPublic, _ := filepath.Abs(publicDir)
 	if _, err := os.Stat(absPublic); err == nil {
 		fs := http.FileServer(http.Dir(absPublic))
-		router.PathPrefix("/").Handler(wsOrStatic(hub, spaHandler(absPublic, fs, os.Getenv(siteURLEnv))))
+		router.PathPrefix("/").Handler(srv.visitorPassPages(wsOrStatic(hub, spaHandler(absPublic, fs, os.Getenv(siteURLEnv)))))
 		log.Printf("[static] serving %s", absPublic)
 	} else {
 		log.Printf("[static] directory %s not found — API-only mode", absPublic)
@@ -596,7 +596,9 @@ func main() {
 		IdleTimeout:  120 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		sig := <-sigCh
@@ -648,9 +650,27 @@ func main() {
 	// process. The server reads the results via the periodic
 	// recompNeighborGraph / fetchResolvedPathForObs paths.
 
-	if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
+	if err := serveUntilShutdown(httpServer.ListenAndServe, shutdownDone, shutdownWait); err != nil {
 		log.Fatalf("[server] %v", err)
 	}
+}
+
+// shutdownWait covers the 15 s HTTP drain and the cleanup after it.
+const shutdownWait = 30 * time.Second
+
+// serveUntilShutdown runs serve. ListenAndServe returns as soon as Shutdown
+// is called, so it then waits for the cleanup to close done, at most limit.
+// Any other error is returned at once.
+func serveUntilShutdown(serve func() error, done <-chan struct{}, limit time.Duration) error {
+	if err := serve(); err != http.ErrServerClosed {
+		return err
+	}
+	select {
+	case <-done:
+	case <-time.After(limit):
+		log.Printf("[server] shutdown not finished after %v, exiting", limit)
+	}
+	return nil
 }
 
 // spaHandler serves static files, falling back to index.html for SPA routes.

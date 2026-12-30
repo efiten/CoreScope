@@ -2981,9 +2981,11 @@
    * Sets server defaults and runs the full pipeline.
    */
   window._customizerV2 = {
-    init: function (serverConfig) {
+    // fallback: serverConfig is not the server's, so an override that equals
+    // it may still differ from the server and stays.
+    init: function (serverConfig, fallback) {
       _serverDefaults = serverConfig || {};
-      _cleanPhantomOverrides();
+      if (!fallback) _cleanPhantomOverrides();
       _runPipeline();
       _initDone = true;
     },

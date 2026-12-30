@@ -199,7 +199,8 @@ any other mail.
 
 ### The admin area
 
-*Admin* in the account menu (on phones: the account page) opens three tabs (four with channel proposals on):
+*Admin* in the account menu (on phones: the account page) opens these tabs, some only when
+their feature is on:
 
 - **Overview**: a *Needs attention* list when something applies (pending accounts older
   than 24 hours, addresses whose mail bounces, accounts with 5 or more failed logins in
@@ -211,6 +212,8 @@ any other mail.
   last 24 hours against `maxMailsPerDay`, and how many nodes are watched by how many
   users (counts only; watch lists are private).
 - **Users**: the user list. *Bouncing mail only* shows addresses whose mail bounces.
+- **Notifications**: whether node notifications, Pushover and mobile push are on, with their use
+  and the relay for mobile push. See [Node notifications](#node-notifications-optional).
 - **Audit**: every recorded action, newest first, filtered by action, period or user.
   Successful and failed logins are recorded without IP address and deleted after 90
   days; a failed login for an address that has no account is not recorded. Other
@@ -218,6 +221,10 @@ any other mail.
 - **Proposals** (only with channel proposals on): proposed hashtag channels by status,
   with *Approve*, *Reject* and *Revoke* and an optional note that the proposer sees.
   Approving asks first, because the channel becomes readable for every visitor.
+- **Observer logins** (only with observer logins on): the MQTT logins users made for their
+  observers.
+- **API** (only with API access on): requests for API keys, the keys with their use, the accounts
+  with the most requests, clients without access, and visitors per day. See [API access](api-access.md#what-the-admin-tab-shows).
 
 Old `#/admin/users` links still work and open the Users tab.
 
@@ -753,6 +760,13 @@ under *My account, Observer MQTT login*, admins under *Admin, Observer logins*.
 Configuration, the EMQX setup and the migration steps: [Personal MQTT logins for
 observers](../observer-mqtt-logins.md).
 
+### API access (optional)
+
+`apiAccess` decides who may read the API. Visitors of the site get a pass by themselves, tools
+and other sites need an API key that a user requests on the account page and an admin approves.
+It is a block of its own in `config.json`, next to `userManagement`, and needs accounts. Setup,
+limits and how to use a key: [API access](api-access.md).
+
 ### Backups
 
 `users.db` holds password hashes and addresses. The server keeps its own snapshots of
@@ -774,7 +788,10 @@ for up to `keep` days (one snapshot a day), and in every downloaded copy until y
 delete that copy.
 
 Snapshots and downloads also contain users' Pushover user keys in plain text, if
-Pushover is set up. Keep them as private as the database itself.
+Pushover is set up. With [API access](api-access.md) on, they also contain the secret that
+signs the visitor passes (whoever has it can make passes), the hashes of the API keys, and the
+addresses and user agents of clients without access of the last 30 days. Keep them as private as
+the database itself.
 
 ```json
 "userManagement": {
@@ -804,7 +821,10 @@ The analyzer database has its own backup route, `GET /api/backup`.
 - with observer logins on: logins revoked since (they authenticate again), the username and
   password from before a reissue (the reissued ones stop working), and the observer bindings
   of the snapshot. Check *Admin, Observer logins* after a restore and revoke or reissue
-  where needed.
+  where needed;
+- with API access on: API keys revoked or deleted since (they work again), the key from before
+  a *Replace key* (the new one stops working), and the limits of the snapshot. Check
+  *Admin, API* after a restore and revoke where needed.
 
 The audit log is replaced too, so note the deletions before you overwrite it.
 
@@ -852,18 +872,22 @@ version N is newer than this binary supports"): run that version or newer. Delet
   your old address gets a notice. Changing your password logs out your other devices.
   The page is grouped into tabs: *Profile* (display name, password, address), *Devices*
   (logged-in devices, companions), *My nodes* (claimed repeaters, observer MQTT login),
-  *Notifications*, *Proposals* and *Data* (settings sync, download my data, delete
-  account). *Notifications* and *Proposals* show only when the operator turned them on.
+  *Notifications*, *Proposals*, *API keys* and *Data* (settings sync, download my data, delete
+  account). *Notifications*, *Proposals* and *API keys* show only when the operator turned them on.
   Each tab has its own address, `#/account?tab=profile` (or `devices`, `nodes`,
-  `notifications`, `proposals`, `data`); the older `#/account?section=…` links in mails
+  `notifications`, `proposals`, `api`, `data`); the older `#/account?section=…` links in mails
   and apps open the tab that holds the section. Switching tabs, also with Back and Forward,
   keeps what you typed in the other tabs.
 - **Download my data:** *My account, Data, Download my data* saves one JSON file with
   your profile (including when and by whom the account was activated), logged-in devices,
   synced settings, proposals, notification settings and watched nodes, and the history of
   your account and of the mail sent to you (including the address each mail went to).
-  An address change you have not confirmed yet is included as `pendingEmail`. Password
-  hashes and login, link and unsubscribe tokens are not in it, and neither is the
+  An address change you have not confirmed yet is included as `pendingEmail`. The
+  file also has your API keys (`apiKeys`: what you requested, the admin's note, the limits,
+  when you accepted the terms, and the use per day) and your own requests to the site per day
+  (`apiUsage`). Both are empty when the site never used API access. The keys themselves are
+  not in it.
+  Password hashes and login, link and unsubscribe tokens are not in it, and neither is the
   server's internal bookkeeping of which notifications it already sent. Other accounts
   in your history appear as a number only. Each download is recorded in the audit log
   (`user.export`).
@@ -898,6 +922,9 @@ version N is newer than this binary supports"): run that version or newer. Delet
   not. *Unclaim* removes your claim. On some analyzers, a repeater that already has
   maintainers shows *Request to maintain* instead: the maintainers (or an admin) approve
   your request before you can edit it.
+- **API keys** (when the operator turned API access on): *My account, API keys* requests a key
+  for a tool or another site, and shows your keys, their limits and their use. See
+  [For tool authors](api-access.md#for-tool-authors).
 - **Never synced:** channel keys and decrypted messages, the API key, panel and column
   sizes, collapsed panels and map positions. They stay in the browser where you set them.
 - **Logging out** asks whether to keep your settings on this device (the default) or
@@ -910,4 +937,6 @@ version N is newer than this binary supports"): run that version or newer. Delet
   The settings on your devices stay, and your next change starts a new copy.
 
 Admins can see your display name and email address in the Users list, and when you
-logged in or someone failed to log in to your account (kept 90 days, no IP address).
+logged in or someone failed to log in to your account (kept 90 days, no IP address). With API
+access on they also see your requests for API keys, your keys (never the key itself) and the
+use of each key.

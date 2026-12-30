@@ -33,9 +33,11 @@ function harness(options = {}) {
       if (url === '/api/config/map') {
         if (options.configPromise) return options.configPromise;
         if (options.failConfig) return Promise.reject(Error('offline'));
-        return Promise.resolve({ json: () => options.config || { center: [12, 34], zoom: 6 } });
+        if (options.limited) return Promise.reject(Object.assign(new Error('daily limit reached'), { code: 'daily_limit' }));
+        if (options.refuse) return Promise.resolve({ ok: false, status: 401, json: () => ({ code: 'visitor_pass_required' }) });
+        return Promise.resolve({ ok: true, json: () => options.config || { center: [12, 34], zoom: 6 } });
       }
-      return Promise.resolve({ json: () => ({ features: [], observers: [] }) });
+      return Promise.resolve({ ok: true, json: () => ({ features: [], observers: [] }) });
     },
     L: {
       map: () => {
@@ -74,14 +76,22 @@ function harness(options = {}) {
   }
   h = harness({ blockStorage: true }); await h.init(); h.maps[0].events.moveend();
   h = harness({ failConfig: true }); await h.init(); assert.deepStrictEqual(h.maps[0].center, [37.6, -122.1]); assert.equal(h.maps[0].zoom, 9);
+  h = harness({ failConfig: true }); await h.init(); h.maps[0].setView([40, 50], 10); h.maps[0].events.moveend();
+  assert.equal(JSON.parse(h.storage['rx-coverage-view']).lat, 40, 'without a refusal the view is saved as before');
+  for (const options of [{ refuse: true }, { limited: true }]) {
+    h = harness(options); await h.init(); h.maps[0].setView([40, 50], 10); h.maps[0].events.moveend();
+    assert.equal(h.storage['rx-coverage-view'], undefined, 'a map on the fallback view does not save it');
+    h = harness({ ...options, saved: JSON.stringify({ lat: 22, lng: 44, zoom: 11 }) }); await h.init(); h.maps[0].setView([40, 50], 10); h.maps[0].events.moveend();
+    assert.equal(JSON.parse(h.storage['rx-coverage-view']).lat, 40, 'a saved view stays in use');
+  }
   h = harness({ hash: '#/rx-coverage?rx=abcd' }); await h.init(); h.timers.forEach(fn => fn()); await flush(); assert(h.requests.some(url => url.includes('bbox=-90,-180')));
   let resolve;
   h = harness({ configPromise: new Promise(r => { resolve = r; }) });
-  await h.init(); h.page.destroy(); resolve({ json: () => ({ center: [12, 34], zoom: 6 }) }); await flush(); assert.equal(h.maps.length, 0, 'late config must not recreate a destroyed map');
+  await h.init(); h.page.destroy(); resolve({ ok: true, json: () => ({ center: [12, 34], zoom: 6 }) }); await flush(); assert.equal(h.maps.length, 0, 'late config must not recreate a destroyed map');
   let delayed;
   h = harness({ configPromise: new Promise(r => { delayed = r; }) });
   await h.init(); h.page.destroy(); h.page.init({ innerHTML: '' }); await flush();
-  delayed({ json: () => ({ center: [12, 34], zoom: 6 }) }); await flush();
+  delayed({ ok: true, json: () => ({ center: [12, 34], zoom: 6 }) }); await flush();
   assert.equal(h.maps.length, 1, 'old config response must not create a map after re-entry');
   // A stale 150 ms layout timer must not fetch for the next visit.
   const oldMove = h.maps[0].events.moveend;

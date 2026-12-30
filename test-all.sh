@@ -16,12 +16,15 @@ node tests/unit/test-a11y-1719-contrast-root-causes-e2e.js
 node tests/unit/test-a11y-1996-scope-audit-chips.js
 node tests/unit/test-a11y-axe-1668-selftest.js
 node tests/unit/test-a11y-axe-routes-coverage.js
+node tests/unit/test-admin-api-ui.js
 node tests/unit/test-admin-dashboard-ui.js
 node tests/unit/test-aging.js
 node tests/unit/test-analytics-channels-integration.js
 node tests/unit/test-subpath-signal-rounding.js
 node tests/unit/test-anl1-tooltip-render.js
 node tests/unit/test-anonymous-mode.js
+node tests/unit/test-api-access-client.js
+node tests/unit/test-api-keys-ui.js
 node tests/unit/test-api-base.js
 node tests/unit/test-api-bench.js
 node tests/unit/test-area-filter.js
@@ -68,6 +71,7 @@ node tests/unit/test-web-container.js
 node tests/unit/test-theme-url-param-2236.js
 node tests/unit/test-fetch-all-nodes-pagination.js
 node tests/unit/test-throttled-refresher.js
+node tests/unit/test-nodes-filtered-reload.js
 node tests/unit/test-map-node-load-order.js
 node tests/unit/test-fluid-scaffolding.js
 node tests/unit/test-frontend-helpers.js
@@ -111,6 +115,7 @@ node tests/unit/test-planner-los-vectors.js
 node tests/unit/test-planner-area.js
 node tests/unit/test-planner-coverage.js
 node tests/unit/test-planner.js
+node tests/unit/test-refused-data.js
 node tests/unit/test-issue-1418-edge-weights.js
 node tests/unit/test-issue-1418-polish-review.js
 node tests/unit/test-issue-1418-raw-hex-extraction.js

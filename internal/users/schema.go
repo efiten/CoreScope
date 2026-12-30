@@ -344,38 +344,48 @@ var migrations = [][]string{
 }
 
 func (s *Store) migrate() error {
-	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`); err != nil {
-		return fmt.Errorf("users: schema_version: %w", err)
+	return s.migrateList("schema_version", migrations)
+}
+
+// migrateList applies the entries of list that versionTable has not recorded
+// yet. versionTable is a constant of this package, never input.
+func (s *Store) migrateList(versionTable string, list [][]string) error {
+	what, step := "schema", "migration"
+	if versionTable != "schema_version" {
+		what, step = versionTable, versionTable+" migration"
 	}
-	v, err := s.SchemaVersion()
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS ` + versionTable + ` (version INTEGER NOT NULL)`); err != nil {
+		return fmt.Errorf("users: %s: %w", versionTable, err)
+	}
+	v, err := s.versionOf(versionTable)
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, err := s.db.Exec(`INSERT INTO schema_version (version) VALUES (0)`); err != nil {
-			return fmt.Errorf("users: init schema_version: %w", err)
+		if _, err := s.db.Exec(`INSERT INTO ` + versionTable + ` (version) VALUES (0)`); err != nil {
+			return fmt.Errorf("users: init %s: %w", versionTable, err)
 		}
 		v = 0
 	} else if err != nil {
-		return fmt.Errorf("users: read schema_version: %w", err)
+		return fmt.Errorf("users: read %s: %w", versionTable, err)
 	}
-	if v > len(migrations) {
-		return fmt.Errorf("users: database schema version %d is newer than this binary supports (%d)", v, len(migrations))
+	if v > len(list) {
+		return fmt.Errorf("users: database %s version %d is newer than this binary supports (%d)", what, v, len(list))
 	}
-	for i := v; i < len(migrations); i++ {
+	for i := v; i < len(list); i++ {
 		tx, err := s.db.Begin()
 		if err != nil {
 			return err
 		}
-		for _, stmt := range migrations[i] {
+		for _, stmt := range list[i] {
 			if _, err := tx.Exec(stmt); err != nil {
 				tx.Rollback()
-				return fmt.Errorf("users: migration %d: %w", i+1, err)
+				return fmt.Errorf("users: %s %d: %w", step, i+1, err)
 			}
 		}
-		if _, err := tx.Exec(`UPDATE schema_version SET version = ?`, i+1); err != nil {
+		if _, err := tx.Exec(`UPDATE `+versionTable+` SET version = ?`, i+1); err != nil {
 			tx.Rollback()
-			return fmt.Errorf("users: migration %d: %w", i+1, err)
+			return fmt.Errorf("users: %s %d: %w", step, i+1, err)
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("users: migration %d: %w", i+1, err)
+			return fmt.Errorf("users: %s %d: %w", step, i+1, err)
 		}
 	}
 	return nil
@@ -384,7 +394,11 @@ func (s *Store) migrate() error {
 // SchemaVersion returns the applied schema version (sql.ErrNoRows on a
 // database that has never been migrated).
 func (s *Store) SchemaVersion() (int, error) {
+	return s.versionOf("schema_version")
+}
+
+func (s *Store) versionOf(versionTable string) (int, error) {
 	var v int
-	err := s.db.QueryRow(`SELECT version FROM schema_version`).Scan(&v)
+	err := s.db.QueryRow(`SELECT version FROM ` + versionTable).Scan(&v)
 	return v, err
 }

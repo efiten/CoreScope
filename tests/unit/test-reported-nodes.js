@@ -13,10 +13,12 @@ const code = fs.readFileSync(path.join(REPO_ROOT, 'public', 'reported-nodes.js')
 const escSrc = fs.readFileSync(path.join(REPO_ROOT, 'public', 'app.js'), 'utf8').match(/function escapeHtml\(s\) \{[\s\S]*?\n\}/);
 assert.ok(escSrc, 'escapeHtml not found in app.js');
 let fetched = 0;
+const okAnswer = () => Promise.resolve({ ok: true, json: () => Promise.resolve(fixture) });
+let answer = okAnswer;
 const sandbox = {
   window: {},
   escapeHtml: vm.runInNewContext('(' + escSrc[0].replace(/^function escapeHtml/, 'function') + ')'),
-  fetch: () => { fetched++; return Promise.resolve({ ok: true, json: () => Promise.resolve(fixture) }); },
+  fetch: () => { fetched++; return answer(); },
   Date,
 };
 vm.createContext(sandbox);
@@ -80,5 +82,28 @@ assert.strictEqual((R.searchItemsHtml(fixture.nodes, '', 1).match(/search-result
   assert.strictEqual(a.nodes.length, 2);
   assert.strictEqual(b, a);
   assert.strictEqual(fetched, 1, 'cached within the TTL');
+
+  // A refusal or a failed request is an empty list once, not for the TTL.
+  for (const failed of [() => Promise.resolve({ ok: false, status: 429, json: () => Promise.resolve({ code: 'rate_limit' }) }),
+    () => Promise.reject(new Error('offline'))]) {
+    R._reset();
+    fetched = 0;
+    answer = failed;
+    const [c, d] = await Promise.all([R.load(), R.load()]);
+    assert.strictEqual(c.nodes.length, 0);
+    assert.strictEqual(d, c, 'callers at the same time share one request');
+    answer = okAnswer;
+    assert.strictEqual((await R.load()).nodes.length, 2, 'the next view asks again');
+    assert.strictEqual(fetched, 2);
+  }
+
+  // 404 is the answer of a server without the feature: kept, so a search or a
+  // page change does not ask again.
+  R._reset();
+  fetched = 0;
+  answer = () => Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({ error: 'disabled' }) });
+  assert.strictEqual((await R.load()).nodes.length, 0);
+  assert.strictEqual((await R.load()).nodes.length, 0);
+  assert.strictEqual(fetched, 1, 'a 404 is cached within the TTL');
   console.log('reported-nodes OK');
 })().catch((e) => { console.error(e); process.exit(1); });

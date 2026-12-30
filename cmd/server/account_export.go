@@ -13,8 +13,8 @@ import (
 
 // accountExport is GET /api/account/export: everything users.db holds about
 // the logged-in account (docs/specs/2026-10-08-account-export-and-users-backup-design.md).
-// Credentials are left out on purpose: the password hash, session, link and
-// unsubscribe tokens and companion link challenges; of a pending email
+// Credentials are left out on purpose: the password hash, API key hashes,
+// session, link and unsubscribe tokens and companion link challenges; of a pending email
 // change only the new address is exported. Other accounts appear as ids only (activatedBy, audit).
 type accountExport struct {
 	FormatVersion    int                     `json:"formatVersion"`
@@ -31,6 +31,8 @@ type accountExport struct {
 	RepeaterClaimRequests []claimRequestRefJSON `json:"repeaterClaimRequests"`
 	Settings              *exportSettings       `json:"settings"`
 	Proposals             []exportProposal      `json:"proposals"`
+	APIKeys               []exportAPIKey        `json:"apiKeys"`
+	APIUsage              []apiUsageDayJSON     `json:"apiUsage"` // the account's own requests per day
 	Notifications         exportNotifications   `json:"notifications"`
 	Audit                 []exportAuditEntry    `json:"audit"`
 	Mail                  []exportMail          `json:"mail"`
@@ -91,6 +93,14 @@ type exportProposal struct {
 	Note      string               `json:"note"`
 	CreatedAt string               `json:"createdAt"`
 	DecidedAt *string              `json:"decidedAt"`
+}
+
+// exportAPIKey is a key without its token hash.
+type exportAPIKey struct {
+	apiKeyJSON
+	TermsAcceptedAt string            `json:"termsAcceptedAt"`
+	TermsHash       string            `json:"termsHash"` // of the accepted text
+	Usage           []apiUsageDayJSON `json:"usage"`
 }
 
 type exportNotifications struct {
@@ -159,6 +169,7 @@ func (a *authService) buildAccountExport(u *users.User, now time.Time) (*account
 		ObserverBindings: []exportObserverBinding{},
 		RepeaterClaims:   []repeaterClaimRefJSON{},
 		Proposals:        []exportProposal{},
+		APIKeys:          []exportAPIKey{},
 		Notifications:    exportNotifications{Watches: []exportWatch{}, PushDevices: []exportPushDevice{}},
 		Audit:            []exportAuditEntry{},
 		Mail:             []exportMail{},
@@ -225,6 +236,21 @@ func (a *authService) buildAccountExport(u *users.User, now time.Time) (*account
 	for _, p := range props {
 		x.Proposals = append(x.Proposals, exportProposal{Kind: p.Kind, Subject: p.Subject, Status: p.Status, Note: p.Note,
 			CreatedAt: rfc3339(p.CreatedAt), DecidedAt: rfc3339Ptr(p.DecidedAt)})
+	}
+	keys, err := a.st.APIKeysByUser(u.ID)
+	if err != nil {
+		return nil, fmt.Errorf("API keys: %w", err)
+	}
+	usage, err := a.st.APIUsageOfUser(u.ID, "")
+	if err != nil {
+		return nil, fmt.Errorf("API usage: %w", err)
+	}
+	keyUsage, accountUsage := splitUsage(usage)
+	x.APIUsage = accountUsage
+	for i := range keys {
+		k := &keys[i]
+		x.APIKeys = append(x.APIKeys, exportAPIKey{apiKeyJSON: apiKeyToJSON(k), TermsAcceptedAt: rfc3339(k.TermsAt),
+			TermsHash: k.TermsHash, Usage: usageOrEmpty(keyUsage[k.ID])})
 	}
 	prefs, err := a.st.StoredNotifyPrefs(u.ID)
 	if err != nil {

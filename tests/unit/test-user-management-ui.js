@@ -339,6 +339,12 @@ NAVS.forEach((n) => {
     assert.strictEqual(a[0].hash, '#/account');
     assert.strictEqual(a[0].label, 'My account');
   });
+  test(n.name + ': API entry only with apiAccess on, before the account entry', () => {
+    const list = get({ MC_USER_MGMT: { enabled: true, apiAccess: 'observe' } });
+    assert.strictEqual(list.slice(-2).map((r) => r.hash).join(' '), '#/api-terms #/account/login');
+    assert.strictEqual(list[list.length - 2].label, 'API');
+    assert(get({ MC_USER_MGMT: { enabled: true, apiAccess: '' } }).every((r) => r.route !== 'api-terms'));
+  });
   test(n.name + ': coverage insert still present after analytics', () => {
     const list = get({ MC_CLIENT_RX_COVERAGE: true, MC_USER_MGMT: { enabled: true } });
     const i = list.findIndex((r) => r.route === 'analytics');

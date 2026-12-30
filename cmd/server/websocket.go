@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -20,6 +21,7 @@ type Hub struct {
 	allowedOrigins []string   // allowlist for /ws CheckOrigin (see SetAllowedOrigins)
 	limits         *wsLimiter // #1794: per-IP caps and deny list; nil allows everything
 	pingInterval   time.Duration
+	now            func() time.Time // for the end of a pass or session
 }
 
 // SetAllowedOrigins configures the origin allowlist consulted by the
@@ -90,6 +92,8 @@ type Client struct {
 	// (#1794). Always non-nil so Unregister needs no nil check; it is a no-op
 	// when limits are disabled.
 	release func()
+	caller  accessCaller // who the access gate saw; zero with apiAccess off
+	ended   atomic.Bool  // access ended: writePump sends nothing but a close frame
 }
 
 // ConfigureLimits installs the #1794 transport limits. Called once at
@@ -118,6 +122,7 @@ func NewHub() *Hub {
 	h := &Hub{
 		clients:      make(map[*Client]bool),
 		pingInterval: 30 * time.Second,
+		now:          time.Now,
 	}
 	h.upgrader = websocket.Upgrader{
 		ReadBufferSize:  1024,
@@ -172,6 +177,30 @@ func (h *Hub) Close() {
 	log.Println("[ws] all clients disconnected")
 }
 
+// CloseCallers disconnects the clients whose caller matches and returns how
+// many. It does not wait for the network. match runs under the hub lock and
+// must not take another one. Safe on nil.
+func (h *Hub) CloseCallers(match func(accessCaller) bool) int {
+	if h == nil {
+		return 0
+	}
+	n := 0
+	h.mu.Lock()
+	for c := range h.clients {
+		if match(c.caller) {
+			c.ended.Store(true) // before the close, which wakes writePump
+			c.closeOnce.Do(func() { close(c.send) })
+			delete(h.clients, c)
+			n++
+		}
+	}
+	h.mu.Unlock()
+	if n > 0 {
+		log.Printf("[ws] closed %d client(s): access ended", n)
+	}
+	return n
+}
+
 // Broadcast sends a message to all connected clients.
 func (h *Hub) Broadcast(msg interface{}) {
 	if h.ClientCount() == 0 {
@@ -222,10 +251,18 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		conn:    conn,
 		send:    make(chan []byte, 256),
 		release: release,
+		caller:  callerFrom(r.Context()),
+	}
+	if slot := client.caller.slot; slot != nil {
+		slot.kept = true
+		client.release = func() {
+			release()
+			slot.release()
+		}
 	}
 	h.Register(client)
 
-	go client.writePump(h.pingInterval)
+	go client.writePump(h.pingInterval, h.now)
 	go client.readPump(h)
 }
 
@@ -259,7 +296,12 @@ func (c *Client) readPump(hub *Hub) {
 	}
 }
 
-func (c *Client) writePump(pingInterval time.Duration) {
+// writeAccessEnded tells the client that its pass, session or key ended.
+func (c *Client) writeAccessEnded() {
+	c.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "access ended"))
+}
+
+func (c *Client) writePump(pingInterval time.Duration, now func() time.Time) {
 	ticker := time.NewTicker(pingInterval)
 	defer func() {
 		ticker.Stop()
@@ -269,6 +311,10 @@ func (c *Client) writePump(pingInterval time.Duration) {
 		select {
 		case message, ok := <-c.send:
 			c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if c.ended.Load() {
+				c.writeAccessEnded()
+				return
+			}
 			if !ok {
 				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
 				return
@@ -278,6 +324,10 @@ func (c *Client) writePump(pingInterval time.Duration) {
 			}
 		case <-ticker.C:
 			c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if end := c.caller.expires; !end.IsZero() && !now().Before(end) {
+				c.writeAccessEnded()
+				return
+			}
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}

@@ -469,7 +469,7 @@ function deferred() {
   // whole detached controls DOM on every visit.
   function realFilters(env) {
     const { win } = env;
-    const json = (d) => ({ json: () => Promise.resolve(d) });
+    const json = (d) => ({ ok: true, json: () => Promise.resolve(d) });
     win.CSApi = { fetch: (u) => Promise.resolve(json(
       u.indexOf('areas') >= 0 ? [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }]
         : u.indexOf('quick-picks') >= 0 ? [] : { r1: 'One', r2: 'Two' })) };

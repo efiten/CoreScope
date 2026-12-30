@@ -44,15 +44,24 @@ func ValidateDisplayName(raw string) (string, error) {
 	if c := utf8.RuneCountInString(n); c < 2 || c > 32 {
 		return "", &ValidationError{Msg: "display name must be 2 to 32 characters"}
 	}
-	for _, r := range n {
+	if hasInvisible(n) {
+		return "", &ValidationError{Msg: "display name contains invisible or control characters"}
+	}
+	return n, nil
+}
+
+// hasInvisible reports control, format (bidi, zero-width) or line/paragraph
+// separator characters. ZWJ (U+200D) is allowed.
+func hasInvisible(s string) bool {
+	for _, r := range s {
 		if r == '\u200d' {
 			continue
 		}
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
-			return "", &ValidationError{Msg: "display name contains invisible or control characters"}
+			return true
 		}
 	}
-	return n, nil
+	return false
 }
 
 // ValidatePassword enforces length only (10–128 characters), per NIST 800-63B.

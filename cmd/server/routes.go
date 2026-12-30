@@ -298,6 +298,9 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	// for /api/* — see docs/deployment-behind-cdn.md.
 	r.Use(cdnDetectionMiddleware)
 
+	// apiAccess: refuse data requests without a pass, login or key.
+	r.Use(s.accessGate)
+
 	// Optional user management: routes exist only when the feature is on.
 	if s.auth != nil {
 		s.registerAuthRoutes(r)
@@ -513,29 +516,45 @@ func (s *Server) perfMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// statusRecorder keeps the status code a handler writes, for perfMiddleware.
+// statusRecorder keeps the status code a handler writes, for perfMiddleware,
+// and the size of the body, for accessGate.
 // A handler that never calls WriteHeader answers 200.
 type statusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	bytes       int64
+	onHeader    func(http.Header) // called before the headers are sent; may be nil
+}
+
+// sendHeader runs onHeader once. A handler that writes nothing never gets
+// here, so the caller of the handler does it afterwards.
+func (r *statusRecorder) sendHeader() {
+	if !r.wroteHeader && r.onHeader != nil {
+		r.onHeader(r.Header())
+	}
+	r.wroteHeader = true
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
 	// 1xx responses are informational; the final status follows.
 	if !r.wroteHeader && code >= 200 {
-		r.status, r.wroteHeader = code, true
+		r.status = code
+		r.sendHeader()
 	}
 	r.ResponseWriter.WriteHeader(code)
 }
 
 func (r *statusRecorder) Write(b []byte) (int, error) {
-	r.wroteHeader = true
-	return r.ResponseWriter.Write(b)
+	r.sendHeader()
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += int64(n)
+	return n, err
 }
 
 // Flush keeps streaming responses working through the recorder.
 func (r *statusRecorder) Flush() {
+	r.sendHeader()
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -544,8 +563,10 @@ func (r *statusRecorder) Flush() {
 // ReadFrom keeps io.Copy on the underlying writer's ReadFrom (sendfile for
 // the backup downloads).
 func (r *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
-	r.wroteHeader = true
-	return io.Copy(r.ResponseWriter, src)
+	r.sendHeader()
+	n, err := io.Copy(r.ResponseWriter, src)
+	r.bytes += n
+	return n, err
 }
 
 // Unwrap lets http.ResponseController reach the underlying writer.
@@ -653,7 +674,11 @@ func (s *Server) clientUserManagement() *ClientUserManagement {
 	if s.auth == nil {
 		return nil
 	}
-	return &ClientUserManagement{Enabled: true, ChannelProposals: s.auth.set.proposals.enabled, Notifications: s.auth.notify != nil, CompanionLinking: true, ObserverLogins: s.auth.set.observerLogins.enabled, RepeaterTokens: true}
+	c := &ClientUserManagement{Enabled: true, ChannelProposals: s.auth.set.proposals.enabled, Notifications: s.auth.notify != nil, CompanionLinking: true, ObserverLogins: s.auth.set.observerLogins.enabled, RepeaterTokens: true}
+	if s.auth.access != nil {
+		c.APIAccess = string(s.auth.access.set.mode)
+	}
+	return c
 }
 
 func (s *Server) handleConfigAreas(w http.ResponseWriter, r *http.Request) {

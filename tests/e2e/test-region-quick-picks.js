@@ -37,9 +37,9 @@ async function setup(regions, picks, opts) {
   w.fetch = async (url) => {
     if (String(url).includes('region-quick-picks')) {
       if (opts.picksFail) throw new Error('offline');
-      return { json: async () => ({ quickPicks: picks }) };
+      return { ok: true, json: async () => ({ quickPicks: picks }) };
     }
-    return { json: async () => regions };
+    return { ok: true, json: async () => regions };
   };
   API_SRC.forEach((src) => w.eval(src));
   w.eval(SRC);

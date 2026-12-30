@@ -252,6 +252,10 @@ type Config struct {
 	// see UserManagementEnabled.
 	UserManagement *UserManagementConfig `json:"userManagement,omitempty"`
 
+	// APIAccess limits who may read the data routes. Needs userManagement;
+	// absent or mode "off" means off.
+	APIAccess *APIAccessConfig `json:"apiAccess,omitempty"`
+
 	// HashChannels and ChannelKeys are the ingestor's channel configuration,
 	// read here for the names only: a channel proposal for a configured name
 	// is refused (see configuredChannelNames). ChannelKeys drops the key

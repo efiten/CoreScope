@@ -119,7 +119,7 @@
 
   function unmount() { state.seq++; state.byId = {}; state.busy = {}; }
 
-  window.CSAdminProposals = { mount: mount, unmount: unmount,
+  window.CSAdminProposals = { mount: mount, unmount: unmount, refHtml: refHtml,
     _test: { readHash: readHash, hashFor: hashFor, apiPath: apiPath, rowHtml: rowHtml, refHtml: refHtml,
       approveWarning: approveWarning, act: act, setStatus: setStatus } };
 })();

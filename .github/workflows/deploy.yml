@@ -450,9 +450,10 @@ jobs:
           go build -o ../../corescope-server .
           echo "Go server built successfully"
 
-      # Only test-user-management-e2e.js uses the e2etest build and its server,
-      # and it runs on shard 3. Moving that suite means moving these two too;
-      # it fails loudly (nothing on port 13582) rather than skipping.
+      # Only test-user-management-e2e.js and test-api-access-e2e.js use the
+      # e2etest build, each with its own server, and they run on shard 3. Moving
+      # a suite means moving its server and this build too; it fails loudly
+      # (nothing on port 13582 or 13583) rather than skipping.
       - name: Build Go server (e2etest tag, user management)
         if: matrix.shard == 3
         run: |
@@ -620,6 +621,44 @@ jobs:
           for i in $(seq 1 30); do
             if curl -sf http://localhost:13582/api/healthz > /dev/null 2>&1; then echo "UM server ready after ${i}s"; break; fi
             if [ "$i" -eq 30 ]; then echo "UM server failed to start within 30s"; exit 1; fi
+            sleep 1
+          done
+
+      - name: Start API access E2E server (fake mailer)
+        # test-api-access-e2e.js. trustedProxies: the suite gives each browser
+        # context an address of its own through X-Forwarded-For.
+        if: matrix.shard == 3
+        run: |
+          fuser -k 13583/tcp 2>/dev/null || true
+          rm -rf /tmp/cs-aa
+          mkdir -p /tmp/cs-aa
+          # Own copy of the (already migrated and seeded) fixture; fresh users.db every run.
+          cp test-fixtures/e2e-fixture.db /tmp/cs-aa/on.db
+          echo "Placeholder terms for the browser test: name the source and do not share your key." > /tmp/cs-aa/terms.txt
+          cat > /tmp/cs-aa/config.json <<'JSON'
+          {
+            "port": 13583,
+            "pathTrust": { "minHashBytesForMapping": 1 },
+            "userManagement": {
+              "enabled": true,
+              "dbPath": "/tmp/cs-aa/users.db",
+              "adminEmails": ["admin@example.org"],
+              "publicBaseUrl": "http://localhost:13583",
+              "trustedProxies": ["127.0.0.1", "::1"],
+              "mail": { "provider": "fake", "fromEmail": "noreply@example.org" }
+            },
+            "apiAccess": {
+              "mode": "enforce",
+              "termsFile": "/tmp/cs-aa/terms.txt",
+              "visitor": { "perDay": 60 }
+            }
+          }
+          JSON
+          ./corescope-server-e2e -config-dir /tmp/cs-aa -port 13583 -db /tmp/cs-aa/on.db -public public-instrumented &
+          echo $! > .server-aa.pid
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:13583/api/healthz > /dev/null 2>&1; then echo "API access server ready after ${i}s"; break; fi
+            if [ "$i" -eq 30 ]; then echo "API access server failed to start within 30s"; exit 1; fi
             sleep 1
           done
 
@@ -916,6 +955,7 @@ jobs:
           # #2508-#2510: Nodes filters, count pills and Home health stats on a touch phone.
           suite 3 test-phone-layout-e2e.js BASE_URL=$B
           suite 3 test-user-management-e2e.js BASE_URL=http://localhost:13582 BASE_URL_OFF=$B
+          suite 3 test-api-access-e2e.js BASE_URL=http://localhost:13583
           suite 1 test-map-ducting-e2e.js CHROMIUM_REQUIRE=1 BASE_URL=http://localhost:13596
 
       # #1616: slide-over focus-restore flake-gate. Runs the slide-over
@@ -975,7 +1015,7 @@ jobs:
             kill $(cat .server-um.pid) 2>/dev/null || true
             rm -f .server-um.pid
           fi
-          for f in .server-split.pid .static-split.pid .server-lp.pid .server-ducting.pid .fake-ducting.pid; do
+          for f in .server-aa.pid .server-split.pid .static-split.pid .server-lp.pid .server-ducting.pid .fake-ducting.pid; do
             if [ -f "$f" ]; then kill $(cat "$f") 2>/dev/null || true; rm -f "$f"; fi
           done
 

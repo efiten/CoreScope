@@ -71,3 +71,11 @@
 /* Send test mail (admin-overview.js): the result wraps next to the button, long provider errors included. */
 .admin-mailtest { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
 .admin-mailtest .account-msg { min-width: 0; overflow-wrap: anywhere; }
+
+/* API tab (admin-api.js). The lists use the styles of the API keys tab in account.css. */
+.admin-api a { color: var(--link-color); }
+#adminApiMode { margin: 0; }
+.admin-api .api-key-list form { margin-top: 12px; max-width: 40rem; }
+.admin-api-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 12px; }
+.admin-api-agent { overflow-wrap: anywhere; }
+.admin-api-changed:empty { display: none; }

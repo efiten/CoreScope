@@ -74,4 +74,6 @@ CoreScope auto-generates an OpenAPI 3.0 specification from its route definitions
 
 The spec is always in sync with the running server. No manual maintenance needed.
 
+Some sites require an API key. See [API access](api-access.md#for-tool-authors).
+
 On the public instance: [analyzer.00id.net/api/docs](https://analyzer.00id.net/api/docs)

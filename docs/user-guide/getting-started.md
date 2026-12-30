@@ -60,6 +60,7 @@ Search for your node by name or public key, then click **+ Claim** to add it to 
 | [Live](live.md) | Watch packets flow in real time with map animations |
 | [Analytics](analytics.md) | Deep-dive charts: RF, topology, routes, hash stats |
 | [Channels](channels.md) | Read decrypted channel messages |
+| [API](api-access.md) | How to get an API key, and the operator's terms (only when the operator turned API access on) |
 
 ## Home page features
 

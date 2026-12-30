@@ -1,10 +1,11 @@
 /* Optional user management client (docs/specs/2026-10-06-user-management-design.md).
  * Inert unless /api/config/client advertises userManagement.enabled (roles.js
  * sets window.MC_USER_MGMT). Exposes window.CSAuth and window.CS_USER, and
- * fires 'cs-auth-changed' on window whenever the user changes. */
+ * fires 'cs-auth-changed' on window whenever the user changes, and once with
+ * `initial` set for who was logged in when the page loaded. */
 (function () {
   'use strict';
-  var state = { enabled: false, user: null, ready: null };
+  var state = { enabled: false, user: null, ready: null, known: false };
 
   function request(method, path, body) {
     var opts = { method: method, headers: { 'Accept': 'application/json' } };
@@ -42,11 +43,15 @@
     notify._t = setTimeout(function () { el.classList.remove('visible'); }, 4000);
   }
 
-  function setUser(u) {
+  function setUser(u, loaded) {
+    var initial = !!loaded && !state.known;
+    state.known = true;
     state.user = u || null;
     window.CS_USER = state.user;
     renderControl();
-    window.dispatchEvent(new CustomEvent('cs-auth-changed', { detail: state.user }));
+    var e = new CustomEvent('cs-auth-changed', { detail: state.user });
+    e.initial = initial;
+    window.dispatchEvent(e);
   }
 
   // say shows text in the message box id (account pages, settings sync).
@@ -97,7 +102,8 @@
 
   function refreshMe() {
     return request('GET', '/api/auth/me').then(function (r) {
-      setUser(r.ok ? r.data : null);
+      // Only a 401 says that nobody is logged in; another error keeps the user.
+      if (r.ok || r.status === 401 || !state.known) setUser(r.ok ? r.data : null, true);
       return state.user;
     });
   }
@@ -208,7 +214,7 @@
     setLogoutHandler: setLogoutHandler,
     say: say,
     errText: errText,
-    setUser: setUser,
+    setUser: function (u) { setUser(u); },
     notify: notify,
     ready: function () { return state.ready; },
     isEnabled: function () { return state.enabled; },

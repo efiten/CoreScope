@@ -1192,14 +1192,15 @@ type ClientConfigResponse struct {
 // then, because an older CoreScope answers those paths with the SPA page.
 // RepeaterTokens says device tokens may ask for the repeater scopes and that
 // repeater edits take a baseRevision; a client offers native claims and
-// edits only then.
+// edits only then. APIAccess is the mode, observe or enforce; absent when off.
 type ClientUserManagement struct {
-	Enabled          bool `json:"enabled"`
-	ChannelProposals bool `json:"channelProposals,omitempty"`
-	Notifications    bool `json:"notifications,omitempty"`
-	CompanionLinking bool `json:"companionLinking,omitempty"`
-	ObserverLogins   bool `json:"observerLogins,omitempty"`
-	RepeaterTokens   bool `json:"repeaterTokens,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	ChannelProposals bool   `json:"channelProposals,omitempty"`
+	Notifications    bool   `json:"notifications,omitempty"`
+	CompanionLinking bool   `json:"companionLinking,omitempty"`
+	ObserverLogins   bool   `json:"observerLogins,omitempty"`
+	RepeaterTokens   bool   `json:"repeaterTokens,omitempty"`
+	APIAccess        string `json:"apiAccess,omitempty"`
 }
 
 // CustomizerClientConfig is the operator-side customizer-modal knobs that

@@ -853,6 +853,8 @@
   let directNode = null; // set when navigating directly to #/nodes/:pubkey
 
   let regionChangeHandler = null;
+  let areaChangeHandler = null;
+  let filteredRefresher = null; // throttles advert reloads of a filtered list, see requestFilteredReload
   let packetCountHelpCleanup = null;
 
   function init(app, routeParam) {
@@ -927,8 +929,9 @@
     if (window.LocationPrivacy) window.LocationPrivacy.hydrate(document);
     RegionFilter.init(document.getElementById('nodesRegionFilter'));
     AreaFilter.init(document.getElementById('nodesAreaFilter'));
-    regionChangeHandler = RegionFilter.onChange(function () { _allNodes = null; _fleetSkew = null; loadNodes(); });
-    AreaFilter.onChange(function () { _allNodes = null; _fleetSkew = null; loadNodes(); });
+    const onFilterChange = function () { cancelFilteredReload(); _allNodes = null; _fleetSkew = null; loadNodes(); };
+    regionChangeHandler = RegionFilter.onChange(onFilterChange);
+    areaChangeHandler = AreaFilter.onChange(onFilterChange);
 
     if (search) {
       var _si = document.getElementById('nodeSearch');
@@ -947,10 +950,13 @@
       window.NodesExport.download(nodes, AreaFilter.getSelected());
     });
 
+    if (_allNodesFilter !== listFilter()) _allNodes = null; // changed on another page
     loadNodes();
     if (directNode) selectNode(directNode);
     // Auto-refresh when ADVERT packets arrive via WebSocket (fixes #131)
+    document.addEventListener('visibilitychange', onNodesVisibilityChange);
     wsHandler = debouncedOnWS(function (msgs) {
+      if (!wsHandler) return; // a batch can land after destroy()
       const advertMsgs = msgs.filter(isAdvertMessage);
       if (!advertMsgs.length) return;
 
@@ -964,7 +970,7 @@
       for (const m of advertMsgs) {
         const payload = m.data && m.data.decoded && m.data.decoded.payload;
         const pubKey = payload && (payload.pubKey || payload.public_key);
-        if (!pubKey) { needReload = true; break; }
+        if (!pubKey) { needReload = true; continue; }
 
         const existing = _allNodes.find(n => n.public_key === pubKey);
         if (existing) {
@@ -975,17 +981,46 @@
           if (ts) existing.last_seen = ts;
         } else {
           needReload = true;
-          break;
         }
       }
 
-      if (needReload) {
+      if (needReload && listFilter() !== NO_LIST_FILTER) {
+        requestFilteredReload();
+      } else if (needReload) {
         _allNodes = null;
         _fleetSkew = null;
         invalidateApiCache('/nodes');
       }
       loadNodes(true);
     }, 5000);
+  }
+
+  // The filters the server applies to the list (see loadNodes): with one of
+  // them it returns only part of the nodes.
+  function listFilter() {
+    return (RegionFilter.getRegionParam() || '') + NO_LIST_FILTER + (AreaFilter.getAreaParam() || '');
+  }
+
+  // Every advert from outside the filter is of a node this list does not have.
+  // Reload for those at most once per 5 minutes, and not in a hidden tab.
+  function requestFilteredReload() {
+    if (!filteredRefresher) {
+      filteredRefresher = createThrottledRefresher(function () {
+        _fleetSkew = null;
+        invalidateApiCache('/nodes');
+        return loadNodes(true, true);
+      });
+    }
+    filteredRefresher.request();
+  }
+
+  function cancelFilteredReload() {
+    if (filteredRefresher) filteredRefresher.cancel();
+    filteredRefresher = null;
+  }
+
+  function onNodesVisibilityChange() {
+    if (filteredRefresher && !document.hidden) filteredRefresher.onVisible();
   }
 
   /**
@@ -1543,13 +1578,21 @@
     removeDetailMap();
     if (regionChangeHandler) RegionFilter.offChange(regionChangeHandler);
     regionChangeHandler = null;
+    if (areaChangeHandler) AreaFilter.offChange(areaChangeHandler);
+    areaChangeHandler = null;
+    document.removeEventListener('visibilitychange', onNodesVisibilityChange);
+    cancelFilteredReload();
+    _loadSeq++; // a load still under way starts no other
     nodes = [];
     selectedKey = null;
   }
 
   let _themeRefreshHandler = null;
 
+  const NO_LIST_FILTER = '|';
   let _allNodes = null; // cached full node list
+  let _allNodesFilter = NO_LIST_FILTER; // listFilter() it was loaded with
+  let _loadSeq = 0; // number of the newest load that asked the server
   let _fleetSkew = null; // cached clock skew map: pubkey → {severity, recentMedianSkewSec, medianSkewSec, ...}
   let _rfParams = null; // #1268 /api/rf-params body: {enabled, presets, nodes: pubkey → {freq, sf, bw, cr, last_advert}}
 
@@ -1722,7 +1765,8 @@
     return ' <span class="dup-name-badge" title="' + escapeHtml(title) + '">(' + keys.length + ')</span>';
   }
 
-  async function loadNodes(refreshOnly) {
+  // refetch: ask the server again, and keep the list there is until it answers.
+  async function loadNodes(refreshOnly, refetch) {
     try {
       // Fetch all nodes via pagination loop — server clamps /api/nodes ?limit
       // to 500 (PR #1540 / v3.8.3 DoS guard), so a single fetch silently
@@ -1730,10 +1774,12 @@
       // total is unreliable under area filters (overwritten with
       // len(filtered)), and so is the page length, since the same filters drop
       // rows from the page. See #1606 and the has_more note in app.js.
-      if (!_allNodes) {
+      if (!_allNodes || refetch) {
         const PAGE_SIZE = 500;
         const SAFETY_CAP = 10000; // hard ceiling to bound runaway loops
         const baseParams = new URLSearchParams({ limit: String(PAGE_SIZE) });
+        const filter = listFilter();
+        const seq = ++_loadSeq;
         const rp = RegionFilter.getRegionParam();
         if (rp) baseParams.set('region', rp);
         const ap = AreaFilter.getAreaParam();
@@ -1755,7 +1801,7 @@
           counts = data.counts || counts || {};
           if (firstTotal === null && typeof data.total === 'number') firstTotal = data.total;
           // M2: progress feedback between pages
-          if (nodesBody && offset > 0) {
+          if (nodesBody && offset > 0 && !refetch) {
             const estTotal = firstTotal || '?';
             nodesBody.innerHTML = '<tr><td colspan="99" style="text-align:center;padding:2em">Loading nodes\u2026 ' + accumulated.length + '/' + estTotal + '</td></tr>';
           }
@@ -1768,6 +1814,13 @@
           if (typeof data.has_more === 'boolean' ? !data.has_more : data.nodes.length === 0) break;
           offset += PAGE_SIZE;
         }
+        // The filter changed meanwhile. A click in it started a newer load. The
+        // filters also drop a saved choice the server no longer has, without
+        // telling this page: then no newer load is coming, so start one.
+        if (listFilter() !== filter) {
+          if (seq === _loadSeq) await loadNodes(refreshOnly, refetch);
+          return;
+        }
         // TODO(m2): per-page cache invalidation — currently each page uses
         // the same CLIENT_TTL.nodeList; fine for now but could be smarter.
         // Dedup by public_key (m1: handles overlapping pages)
@@ -1776,6 +1829,7 @@
           seen.set(accumulated[i].public_key, accumulated[i]);
         }
         _allNodes = Array.from(seen.values());
+        _allNodesFilter = filter;
         // m3: counts from first response only (subsequent pages may differ)
         await skewPromise;
         await rfPromise;
@@ -1825,13 +1879,15 @@
 
       renderCounts();
       updateExportBtn();
-      if (refreshOnly) {
+      // No table yet: the first load was dropped for this one.
+      if (refreshOnly && document.getElementById('nodesBody')) {
         renderRows();
       } else {
         renderLeft();
       }
     } catch (e) {
       console.error('Failed to load nodes:', e);
+      if (refetch && _allNodes) return;
       const tbody = document.getElementById('nodesBody');
       if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="text-center" style="padding:24px;color:var(--error,#ef4444)"><div role="alert" aria-live="polite">Failed to load nodes. Please try again.</div></td></tr>';
     } finally {

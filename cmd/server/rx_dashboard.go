@@ -246,8 +246,8 @@ func (s *Server) requireCompanionView(w http.ResponseWriter, r *http.Request, rx
 		writeError(w, http.StatusForbidden, "this companion's coverage is visible only to its owner or an admin")
 		return false
 	}
-	if key := r.Header.Get("X-API-Key"); key != "" {
-		if s.cfg.APIKey != "" && constantTimeEqual(key, s.cfg.APIKey) && !IsWeakAPIKey(key) {
+	if r.Header.Get("X-API-Key") != "" {
+		if s.operatorKeyOK(r) {
 			return true
 		}
 		return deny()

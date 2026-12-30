@@ -19,8 +19,13 @@ func (s *Server) registerAuthRoutes(r *mux.Router) {
 	// a POST-only path would answer 405 before corsMiddleware could. A
 	// matcher, not a path: it is no API route of its own (not in the spec).
 	r.MatcherFunc(func(req *http.Request, _ *mux.RouteMatch) bool {
-		return req.Method == http.MethodOptions && bearerCORSPath(req.URL.Path)
+		return req.Method == http.MethodOptions &&
+			(bearerCORSPath(req.URL.Path) || s.auth.catalogTakesToken(req.URL.Path))
 	}).HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	if s.auth.access != nil {
+		r.HandleFunc("/api/visitor-pass", s.requireOrigin(s.handleVisitorPass)).Methods("POST")
+		s.registerAPIKeyRoutes(r)
+	}
 	r.HandleFunc("/api/auth/register", s.requireOrigin(s.handleRegister)).Methods("POST")
 	r.HandleFunc("/api/auth/activate", s.requireOrigin(s.handleActivate)).Methods("POST")
 	r.HandleFunc("/api/auth/login", s.requireOrigin(s.handleLogin)).Methods("POST")

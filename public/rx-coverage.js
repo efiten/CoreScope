@@ -555,7 +555,7 @@
   function fitToObserver() {
     if (!map || !selectedRx) { drawCoverage(); return; }
     var url = '/api/rx-coverage?bbox=-90,-180,90,180&z=' + Math.max(8, map.getZoom()) + '&days=' + days + '&rx=' + encodeURIComponent(selectedRx);
-    CSApi.fetch(url).then(function (r) { return r.json(); }).then(function (fc) {
+    CSApi.fetch(url).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(function (fc) {
       if (destroyed || !map) return;
       var minLat = 90, minLon = 180, maxLat = -90, maxLon = -180, any = false;
       (fc.features || []).forEach(function (f) {
@@ -572,7 +572,7 @@
   }
 
   function loadBoard() {
-    CSApi.fetch('/api/rx-leaderboard?days=' + days + '&limit=25').then(function (r) { return r.json(); })
+    return CSApi.fetch('/api/rx-leaderboard?days=' + days + '&limit=25').then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (d) { if (destroyed) return; boardCache = d.observers || []; renderBoard(); })
       .catch(function (e) {
         console.warn('rx-coverage: leaderboard fetch failed', e);
@@ -666,6 +666,7 @@
     // Initialize viewport: explicit URL hash, coverage page's saved position, deployment defaults (#2032).
     var viewport = parseViewportHash(location.hash);
     var explicitViewport = !!viewport;
+    var fallbackView = false; // a refusal hid the server's default: do not save this view
     if (!viewport) {
       try {
         var saved = JSON.parse(localStorage.getItem('rx-coverage-view'));
@@ -678,11 +679,12 @@
       viewport = { lat: 37.6, lon: -122.1, zoom: 9 };
       try {
         var response = await CSApi.fetch('/api/config/map');
+        if (response.status === 401 || response.status === 429) fallbackView = true;
         var cfg = await response.json();
         if (cfg && Array.isArray(cfg.center) && cfg.center.length === 2) {
           viewport = parseViewportHash(new URLSearchParams({ lat: cfg.center[0], lon: cfg.center[1], zoom: cfg.zoom == null ? 9 : cfg.zoom }).toString()) || viewport;
         }
-      } catch (e) {} // Match the main map's offline fallback.
+      } catch (e) { if (e && e.code === 'daily_limit') fallbackView = true; } // Match the main map's offline fallback.
     }
     if (destroyed || current !== generation) return;
     map = L.map('rxMap', { zoomControl: true, attributionControl: false }).setView([viewport.lat, viewport.lon], viewport.zoom);
@@ -697,7 +699,7 @@
     map.on('moveend zoomend', debounce(function () {
       if (destroyed || current !== generation || !map) return;
       var center = map.getCenter();
-      try { localStorage.setItem('rx-coverage-view', JSON.stringify({ lat: center.lat, lng: center.lng, zoom: map.getZoom() })); } catch (e) {}
+      try { if (!fallbackView) localStorage.setItem('rx-coverage-view', JSON.stringify({ lat: center.lat, lng: center.lng, zoom: map.getZoom() })); } catch (e) {}
       syncHash();
       drawCoverage();
     }, 200));
@@ -763,6 +765,6 @@
   }
 
   if (window.addEventListener) window.addEventListener('cs-auth-changed', onAuthChanged);
-  window.CSRxCoverage = { _test: { coverageNodesHtml: coverageNodesHtml, appLinkHtml: appLinkHtml, appPanelHtml: appPanelHtml, coverageUrl: coverageUrl, mineBtnHtml: mineBtnHtml, authUser: authUser, coverageReply: coverageReply, uplinkColorVar: uplinkColorVar, uplinkCellHtml: uplinkCellHtml, freshBody: freshBody } };
+  window.CSRxCoverage = { _test: { coverageNodesHtml: coverageNodesHtml, appLinkHtml: appLinkHtml, appPanelHtml: appPanelHtml, coverageUrl: coverageUrl, mineBtnHtml: mineBtnHtml, authUser: authUser, coverageReply: coverageReply, uplinkColorVar: uplinkColorVar, uplinkCellHtml: uplinkCellHtml, freshBody: freshBody, loadBoard: loadBoard } };
   registerPage('rx-coverage', { init: init, destroy: destroy });
 })();

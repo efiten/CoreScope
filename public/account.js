@@ -1,7 +1,7 @@
 /* Account pages for optional user management.
- *   #/account/login | register | activate?token= | forgot | reset?token= | confirm-email?token= | check-mail
+ *   #/account/login[?tab=] | register | activate?token= | forgot | reset?token= | confirm-email?token= | check-mail
  *   #/account?tab=<tab>          : the signed-in account in tabs (TABS below): profile | devices | nodes |
- *                                 notifications | proposals | data. The old ?section=companions|repeaters|
+ *                                 notifications | proposals | api | data. The old ?section=companions|repeaters|
  *                                 observers|notifications links (mails, Pushover, apps) open the tab holding
  *                                 that section and scroll to it.
  *   #/account/unsubscribe?token= : confirm turning notification mails off (link from a notification mail)
@@ -98,6 +98,8 @@
   function notifyOn() { return !!(window.CSNotify && window.CSNotify.enabled()); }
   function proposalsOn() { return !!(window.CSProposals && window.CSProposals.enabled()); }
 
+  function apiKeysOn() { return !!(window.CSApiKeys && window.MC_USER_MGMT && window.MC_USER_MGMT.apiAccess); }
+
   // The account page's tabs; a tab with when() shows only while it is true.
   var TABS = [
     { id: 'profile', label: 'Profile' },
@@ -105,6 +107,7 @@
     { id: 'nodes', label: 'My nodes' },
     { id: 'notifications', label: 'Notifications', when: notifyOn },
     { id: 'proposals', label: 'Proposals', when: proposalsOn },
+    { id: 'api', label: 'API keys', when: apiKeysOn },
     { id: 'data', label: 'Data' }
   ];
   // Links from before the tabs name a section (?section=): the tab holding it.
@@ -120,6 +123,10 @@
     for (var i = 0; i < tabs.length; i++) if (tabs[i].id === want) return tabs[i];
     return tabs[0];
   }
+
+  // withTab adds the tab the address names to href, so a link to a tab (in a
+  // mail) still opens it after the login page.
+  function withTab(href) { return href + (query().get('tab') ? '?tab=' + readTab(location.hash).id : ''); }
 
   function tabPanel(id, active, inner) {
     return '<section class="account-tab" id="accTab-' + id + '"' + (id === active ? '' : ' hidden') + '>' + inner + '</section>';
@@ -158,6 +165,7 @@
       // ?section=notifications links only.
       notifications: '<h3 id="notifications" class="sr-only">Notifications</h3><div id="notifySection"></div>' + msgBox('notifyMsg'),
       proposals: box('<h3>My proposals</h3>', '<div id="propList"></div>' + msgBox('propMsg')),
+      api: '<div id="apiKeysSection"></div>', // api-keys.js
       data:
         (window.CSSettingsSync ? box('<h3>Settings sync</h3>', '<div id="syncSection"></div>') : '') +
         box('<h3>My data</h3>',
@@ -416,7 +424,7 @@
         return CSAuth.request('POST', '/api/auth/login', { email: val('loginEmail'), password: val('loginPassword') }).then(function (r) {
           if (!r.ok) { CSAuth.say('accountMsg', CSAuth.errText(r), false); return; }
           CSAuth.setUser(r.data);
-          location.hash = '#/account';
+          location.hash = withTab('#/account');
         });
       });
     },
@@ -538,12 +546,13 @@
 
     profile: function (app) {
       var u = CSAuth.user();
-      if (!u) { location.hash = '#/account/login'; return; }
+      if (!u) { location.hash = withTab('#/account/login'); return; }
       shown.app = app;
       shown.userId = u.id;
       shown.showTab = null;
       // readTab returns one of the fixed TABS ids, never text from the address.
       var tab = readTab(location.hash).id;
+      if (window.CSApiKeys) window.CSApiKeys.unmount(); // a previous user's
       app.innerHTML = profileHtml(u, tab);
       document.getElementById('profName').value = u.displayName;
       if (window.CSSettingsSync) window.CSSettingsSync.mountSection(document.getElementById('syncSection'));
@@ -591,8 +600,11 @@
         });
       }
 
-      // showTab switches the panels in place (every tab's content is already
-      // loaded) and, for a click, puts the tab in the address; Back and
+      // The API keys tab loads the first time it is shown.
+      function showApiKeys() { window.CSApiKeys.show(document.getElementById('apiKeysSection')); }
+
+      // showTab switches the panels in place (every tab's content but the API
+      // keys is already loaded) and, for a click, puts the tab in the address; Back and
       // Forward arrive through update with the address already set.
       // Both My nodes and Notifications change watches, so each redraws them
       // when shown.
@@ -611,8 +623,10 @@
         if (!fromAddress) history.pushState(null, '', '#/account?tab=' + id);
         if (id === 'notifications') showNotify();
         if (id === 'nodes') mountWatchToggles();
+        if (id === 'api') showApiKeys();
       }
       shown.showTab = showTab;
+      if (tab === 'api') showApiKeys();
       // Tab links and the links between tabs (data-tab) switch in place; a
       // modified click (new tab or window) keeps the browser's default.
       document.getElementById('accountCard').addEventListener('click', function (e) {
@@ -774,6 +788,7 @@
   });
 
   function destroy() {
+    if (window.CSApiKeys) window.CSApiKeys.unmount();
     shown.app = null;
     shown.userId = null;
     shown.showTab = null;

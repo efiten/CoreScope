@@ -12,6 +12,7 @@
 
 - [Conventions](#conventions)
 - [User management (optional)](#user-management-optional)
+- [API access (optional)](#api-access-optional)
 - [GET /api/stats](#get-apistats)
 - [GET /api/health](#get-apihealth)
 - [GET /api/perf](#get-apiperf)
@@ -133,7 +134,7 @@ These routes are registered only when `userManagement.enabled` is true. When it 
 | `GET /api/account/settings` | session | -> `{revision, generation, doc, allowlist}`. `doc` is `{v: 1, keys: {<localStorage key>: <raw string>}}`, or `null` at revision 0. `generation` is a random id of the stored document (`""` at revision 0): revisions restart at 1 after a `DELETE`, the generation does not repeat. `allowlist` is `[{key, kind, id?}]`: `kind` is `set` (JSON array merged per item; `id` names the field that identifies an item, absent means the item itself) or `scalar` |
 | `PUT /api/account/settings` | session | `{baseRevision, baseGeneration, doc}` -> `{revision, generation}`. `409` `{revision, generation, doc}` when `baseRevision` is not the stored revision or, with a stored document, `baseGeneration` is not its generation; `baseRevision` 0 without a stored document starts a new generation; `400` for another shape, a key that is never synced (`corescope_channel_*`, `live-channel-colors`, `meshcore-api-key`) or a key not in the allowlist; `413` when `doc` is over 256 KiB (body cap 264 KiB); `429` above 60 PUT requests per hour per user |
 | `DELETE /api/account/settings` | session | -> `{ok}`. The next `PUT` with `baseRevision` 0 starts a new document in a new generation |
-| `GET /api/account/export` | session | -> attachment `corescope-account-<YYYY-MM-DD>.json`: `{formatVersion: 1, exportedAt, instance, profile, sessions, companions, settings, proposals, notifications, audit, mail}`. `profile` is `{id, email, displayName, role, status, createdAt, lastLoginAt, emailBouncing, activatedAt, activatedBy}` (`activatedBy` is the admin id, `null` for a link activation); `sessions` `[{kind, label?, createdAt, lastSeenAt, userAgent?}]` (`kind` is `web` or `device`, `label` the device name); `companions` `[{pubkey, name, linkedAt}]`; `settings` `{revision, updatedAt, doc}` or `null`; `proposals` `[{kind, subject, status, note, createdAt, decidedAt}]`; `notifications` `{prefs: {enabled, events} or null, watches: [{pubkey, createdAt}], pushDevices: [{analyzerId, installationId, expiresAt}], pushover: {keyHint, enabled, validatedAt} or null}` (`pushDevices` are mobile push device links); `audit` `[{at, action, actorUserId, targetUserId, detail}]` (other accounts by id only); `mail` `[{to, purpose, sentAt, status, statusAt, reason?, events}]`. No row caps. No password hash, no session, link or unsubscribe token, no companion link challenge and no full Pushover user key (`keyHint` is its last 4 characters). Writes a `user.export` audit row afterwards |
+| `GET /api/account/export` | session | -> attachment `corescope-account-<YYYY-MM-DD>.json`: `{formatVersion: 1, exportedAt, instance, profile, sessions, companions, settings, proposals, apiKeys, apiUsage, notifications, audit, mail}`. `profile` is `{id, email, displayName, role, status, createdAt, lastLoginAt, emailBouncing, activatedAt, activatedBy}` (`activatedBy` is the admin id, `null` for a link activation); `sessions` `[{kind, label?, createdAt, lastSeenAt, userAgent?}]` (`kind` is `web` or `device`, `label` the device name); `companions` `[{pubkey, name, linkedAt}]`; `settings` `{revision, updatedAt, doc}` or `null`; `proposals` `[{kind, subject, status, note, createdAt, decidedAt}]`; `apiKeys` the fields of `GET /api/account/api-keys` with all stored `usage`, plus `termsAcceptedAt` and `termsHash`; `apiUsage` `[{day, requests, bytes, refused}]` of the account itself; `notifications` `{prefs: {enabled, events} or null, watches: [{pubkey, createdAt}], pushDevices: [{analyzerId, installationId, expiresAt}], pushover: {keyHint, enabled, validatedAt} or null}` (`pushDevices` are mobile push device links); `audit` `[{at, action, actorUserId, targetUserId, detail}]` (other accounts by id only); `mail` `[{to, purpose, sentAt, status, statusAt, reason?, events}]`. No row caps. No password hash, no API key or its hash, no session, link or unsubscribe token, no companion link challenge and no full Pushover user key (`keyHint` is its last 4 characters). Writes a `user.export` audit row afterwards |
 | `DELETE /api/account` | session | `{currentPassword}` -> `{ok, message}`. `409` you are the last admin |
 | `GET /api/admin/users?status=&role=&q=&bouncing=` | admin | -> `[adminUser]`, at most 1000, newest first. `status` is `pending`, `active` or `disabled`; `role` is `user` or `admin`; `bouncing=1` keeps only addresses whose mail bounces (any other value is `400`) |
 | `GET /api/admin/users/{id}` | admin | -> `{user, sessions, mail, audit, mailDeliveryStatus}`. `mailDeliveryStatus` is `false` when the provider (`smtp`) cannot report delivery events: mail shows as sent and there is nothing to refresh |
@@ -147,7 +148,7 @@ These routes are registered only when `userManagement.enabled` is true. When it 
 | `GET /api/admin/audit?action=&user=&from=&to=&before=&limit=` | admin | -> `{entries, next}`, newest first. `action` is one action or a group ending in `.*` (`user.login.*`); `user` matches actor or target; `from`/`to` are RFC 3339 and inclusive; pass `next` as `before` for the next page (`null` on the last page); `limit` defaults to 100, capped at 500. Entry: `{id, at, action, actor, target, detail}`, with actor and target `{id, displayName, email}`, `{id, deleted: true}` or `null` (system). Login rows are kept 90 days. `400` on an invalid parameter |
 | `GET /api/admin/stats` | admin | -> `{total, active, pending, disabled, admins, stuckPending, bouncing, new7d, new30d, newPerDay, active7d, active30d, logins24h, failedLogins24h, mail7d, guessing, mailDeliveryStatus}`. `newPerDay` is `[{day, count}]` for 30 UTC days, oldest first; registrations count `user.register` audit rows. `stuckPending` counts pending accounts older than 24 hours. `mail7d` is `{delivered, bounced, blocked, spam, pending, other}` by latest delivery event. `guessing` is `[{userId, displayName, failed}]`: accounts with 5 or more failed logins in 24 hours. `mailDeliveryStatus` is `false` when the provider (`smtp`) cannot report delivery events, so mail counts only as sent |
 | `POST /api/admin/mail/test` | admin | any body ignored -> `{ok: true, provider, messageId}`: a fixed test mail to the calling admin's own address through the configured provider. `502` `{ok: false, provider, error}` with the provider's error text, addresses redacted. Mail log purpose `test`; audit row `mail.test` with detail `{provider, result}` (`ok` or `failed`). `429` above 3 test mails per admin and per IP address per 10 minutes |
-| `GET /api/admin/users-backup` | admin | -> `application/octet-stream`, attachment `corescope-users-<YYYYMMDD-HHMMSS>.db` (UTC): a fresh consistent copy of `users.db`. It holds every password hash and address, so store it encrypted. Writes a `user.backup` audit row. Restore: docs/user-guide/accounts.md, Backups |
+| `GET /api/admin/users-backup` | admin | -> `application/octet-stream`, attachment `corescope-users-<YYYYMMDD-HHMMSS>.db` (UTC): a fresh consistent copy of `users.db`. It holds every password hash and address, and with `apiAccess` on the secret that signs visitor passes, so store it encrypted. Writes a `user.backup` audit row. Restore: docs/user-guide/accounts.md, Backups |
 | `POST /api/mail/brevo/webhook` | `Authorization: Bearer <webhookSecret>` | Brevo transactional event payload -> `{ok}`. `401` on a wrong secret |
 | `POST /api/mail/postal/webhook` | HTTP Basic auth, password `<webhookSecret>` (any user name) | Postal webhook payload `{event, timestamp, payload, uuid}` -> `{ok}`, also for events that are not about a message. `401` on a wrong secret |
 
@@ -168,6 +169,54 @@ Error codes you can get on the routes above:
 | `503` | `"mail could not be sent, try again later"` |
 
 With user management on, every endpoint that needs `X-API-Key` also accepts an admin session (plus the CSRF header for unsafe methods). A request that sends `X-API-Key` is judged on the key alone. `GET /api/config/client` gains `"userManagement": {"enabled": true}` only when the feature is on; that block also carries `"companionLinking": true` on servers with the device-token and companion routes, which CoreDrive RX checks before it shows its login (an older server answers those paths with the SPA page), and `"repeaterTokens": true` on servers whose device tokens can ask for the `repeater:claim` and `repeater:edit` scopes and whose repeater edits take a `baseRevision` (a mobile client offers native repeater claims and edits only then).
+
+---
+
+## API access (optional)
+
+Off by default. With `apiAccess.mode` `observe` or `enforce` (needs `userManagement.enabled`) the server checks every request under `/api/` and every WebSocket upgrade, except the open routes. `observe` serves everything and counts what `enforce` would refuse. Modes, limits, open routes and what counts toward the day: [API access](user-guide/api-access.md).
+
+A client has access with the first of these that matches:
+
+| Client | Sends |
+|---|---|
+| Operator | `X-API-Key`. No limit |
+| Tool or other site | `Authorization: Bearer csk_...`, an API key. An invalid key is refused, also with a valid cookie |
+| Logged-in user | the `cs_session` cookie |
+| Visitor | the `cs_visitor` cookie (HttpOnly, SameSite=Lax, 24 hours), set with the pages of the site |
+
+A refusal has the body `{"error": "string", "code": "string", "docs": "string"}`, where `docs` is the page about API keys:
+
+| Status | `code` | When |
+|---|---|---|
+| `401` | `visitor_pass_required` | No access, and the request has `Sec-Fetch-Site: same-origin`: a page of the site needs a new pass |
+| `401` | `api_key_required` | No access, any other request |
+| `401` | `api_key_invalid` | The API key is wrong, replaced, deleted or revoked |
+| `403` | `live_feed_not_allowed` | WebSocket with a key that has no live feed |
+| `429` | `rate_limit` | Over the limit per minute, or a third WebSocket of one key |
+| `429` | `daily_limit` | Over the limit per UTC day |
+
+Every `429` has `Retry-After` in seconds. In mode `observe`, a response to a client without access has the header `X-CoreScope-API-Notice` instead.
+
+These routes exist only in `observe` and `enforce`. Session routes follow the rules of [User management](#user-management-optional).
+
+| Method and path | Auth | Body and response |
+|---|---|---|
+| `POST /api/visitor-pass` | origin | no body -> `204` + `cs_visitor` cookie. `429` above 30 per hour per client address |
+| `GET /api/terms` | none | -> `{text, hash}`: the operator's terms and their SHA-256 in hex |
+| `GET /api/account/api-keys` | session | -> `{keys: [apiKey + usage]}`, newest first. `usage` is `[{day, requests, bytes, refused}]` for the last 7 UTC days with requests, up to a minute old |
+| `POST /api/account/api-keys` | session | `{name, url, purpose, expectedPerDay, acceptTerms, termsHash}` -> `201` apiKey. `url` may be empty; `termsHash` is the `hash` of the terms the user read. `409` with `code` `terms_changed` when the terms are no longer that text; `409` with 3 open requests; `429` above 5 requests at once, then one more every 4.8 hours |
+| `POST /api/account/api-keys/{id}/token` | session | no body -> `{token, key}`. The only answer that has the key. An earlier one stops working at once. `409` when not approved |
+| `DELETE /api/account/api-keys/{id}` | session | -> `204`. In any state, with its usage |
+| `GET /api/admin/api-access` | admin | -> `{mode, keys, usage, accounts, visitorDays, unkeyed, unkeyedOthers}`, the last 30 UTC days. `keys` is apiKey + `owner` and `reviewer`; `usage` `[{keyId, day, requests, bytes, refused}]`; `accounts` `[{account: {id, displayName, email}, requests, bytes, refused, lastDay}]`, the 20 accounts with the most requests, where `requests` leaves out the requests an open tab repeats by itself and `bytes` includes them; `visitorDays` `[{day, addresses, limited, refused}]`; `unkeyed` `[{address, userAgent, requests, bytes}]`, the 500 clients without access with the most requests, plus rows with an empty `address` and `userAgent` `other` or `expired visitor pass` that are sums, and per address a row with `userAgent` `other user agents` that sums those above 10 a day; `unkeyedOthers` `{clients, requests, bytes}`, the sum of the clients below the 500 |
+| `POST /api/admin/api-keys/{id}/approve` | admin | `{perDay, perMinute, burst, liveFeed, note}` -> apiKey + `owner` and `reviewer`. `409` when not pending, or when the user has 5 active keys |
+| `PUT /api/admin/api-keys/{id}` | admin | the same body -> the same answer. Replaces all limits and the note. `409` when not approved |
+| `POST /api/admin/api-keys/{id}/reject` | admin | `{note}` -> the same answer. `409` when not pending |
+| `POST /api/admin/api-keys/{id}/revoke` | admin | `{note}` -> the same answer. `409` when not approved |
+
+`apiKey` = `{id, name, url, purpose, expectedPerDay, status, note, prefix, hasToken, perDay, perMinute, burst, liveFeed, createdAt, decidedAt}`. `status` is `pending`, `approved`, `rejected` or `revoked`; `prefix` is the start of the key.
+
+`GET /api/config/client` gains `"apiAccess": "observe"` or `"enforce"` inside `userManagement`.
 
 ---
 

@@ -6334,6 +6334,34 @@ body.embed #app.app-fixed {
   padding: 0.1rem 0;
 }
 
+/* api-limit.js: the daily limit and blocked cookies. Fixed, so it does not
+ * move the page or the map, and clear of the bottom nav on phones. */
+.api-limit-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(24px + var(--bottom-nav-reserve, 0px));
+  transform: translateX(-50%);
+  z-index: 1150; /* above the page and its map, below the bottom nav (1200) */
+  box-sizing: border-box;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  padding: 10px 16px;
+  background: var(--card-bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--status-amber);
+  border-radius: 8px;
+  font-size: var(--fs-sm);
+}
+.api-limit-banner[hidden] { display: none; }
+/* Behind an open dialog. Those of a page lie in the stacking context of #app,
+ * at level 0 for the banner whatever their own z-index is. */
+body:has(.modal-overlay:not(.hidden), .search-overlay:not(.hidden), .cust-overlay:not(.hidden)) .api-limit-banner { z-index: calc(var(--z-base) - 1); }
+.api-limit-banner a { color: var(--link-color); text-decoration: underline; }
+/* Above the replay bar of the live page. */
+body:has(.live-page) .api-limit-banner { bottom: calc(12px + var(--vcr-bar-height, 58px) + var(--bottom-nav-reserve, 0px)); }
+body.embed .api-limit-banner { bottom: 24px; }
+
 /* ============================================================
  * #1715 — Neighbor-graph role swatches (`#ngRoleChecks` labels).
  *

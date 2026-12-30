@@ -54,7 +54,10 @@ const maxLabel = 64
 
 // CleanLabel makes a user-supplied device or companion name safe to store:
 // invalid UTF-8 and control characters removed, trimmed, at most 64 runes.
-func CleanLabel(s string) string {
+func CleanLabel(s string) string { return CleanText(s, maxLabel) }
+
+// CleanText is CleanLabel with a limit of max runes.
+func CleanText(s string, max int) string {
 	s = strings.ToValidUTF8(s, "")
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -63,8 +66,8 @@ func CleanLabel(s string) string {
 		return r
 	}, s)
 	s = strings.TrimSpace(s)
-	if r := []rune(s); len(r) > maxLabel {
-		s = strings.TrimSpace(string(r[:maxLabel]))
+	if r := []rune(s); len(r) > max {
+		s = strings.TrimSpace(string(r[:max]))
 	}
 	return s
 }

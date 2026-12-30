@@ -409,6 +409,8 @@ func newLKFixture(t *testing.T) *lkFixture {
 	a.set.notify = notifySettings{enabled: true, interval: time.Minute, perUserPerDay: 5,
 		maxMailsPerDay: 100, maxWatchesPerUser: 10}
 	a.notify = newNotifier(a, serverNotifySource{s: srv}, time.Now)
+	now := time.Now()
+	a.access = newAPIAccess(a.st, testAccessSettings(t, accessObserve), testPasses(&now).key)
 	srv.auth = a
 
 	// Terrain: route LOS over resident flat tiles, the planner over the test

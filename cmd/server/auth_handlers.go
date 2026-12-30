@@ -318,10 +318,23 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		_ = a.st.DeleteSessionByToken(c.Value)
+		a.endCookieSession(c.Value)
 	}
 	a.clearSessionCookie(w)
 	writeJSON(w, okResponse{OK: true})
+}
+
+// endCookieSession deletes the session of a raw cookie token.
+func (a *authService) endCookieSession(raw string) {
+	if a.access != nil {
+		if sess, err := a.st.LookupSession(raw); err == nil {
+			defer a.access.dropAccount(sess.UserID) // after the delete
+		}
+	}
+	_ = a.st.DeleteSessionByToken(raw)
+	if a.access != nil {
+		a.access.sessions.forget(users.HashToken(raw)) // also when the lookup failed
+	}
 }
 
 // handleMe answers the caller; a device token gets no CSRF token (it never
@@ -392,6 +405,7 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	a.access.dropAccount(uid)
 	// A pending email change must not survive the owner's recovery.
 	if err := a.invalidateTokens("reset", uid, users.PurposeEmailChange); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")

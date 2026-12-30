@@ -109,12 +109,20 @@
       _detailCache.set(pk, cached);
       return Promise.resolve(cached);
     }
+    var refused = false; // by the server or the network: says nothing about the node
+    function get(path) {
+      return CSApi.fetch(path).then(function (r) {
+        if (r.status === 401 || r.status === 429) refused = true;
+        return r.ok ? r.json() : null;
+      }).catch(function () { refused = true; return null; });
+    }
     return Promise.all([
-      CSApi.fetch('/api/nodes/' + pk).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
-      CSApi.fetch('/api/nodes/' + pk + '/analytics?window=24h').then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
-      CSApi.fetch('/api/nodes/' + pk + '/paths?limit=20').then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+      get('/api/nodes/' + pk),
+      get('/api/nodes/' + pk + '/analytics?window=24h'),
+      get('/api/nodes/' + pk + '/paths?limit=20'),
     ]).then(function (out) {
-      var result = { detail: out[0], analytics: out[1], paths: out[2] };
+      var result = { detail: out[0], analytics: out[1], paths: out[2], refused: refused };
+      if (refused) return result;
       // Evict oldest entry (Map preserves insertion order) before adding.
       while (_detailCache.size >= DETAIL_CACHE_MAX) {
         var oldestKey = _detailCache.keys().next().value;
@@ -177,8 +185,8 @@
             suspectedWarn +
             '<span class="mc-rt-detail-meta">' + rel + ' · ' + escapeHtml(node.role || p.role || '?') + ' · ' + pkShort + '</span>' +
           '</div>' +
-          '<div class="mc-rt-detail-snr"><span class="mc-rt-detail-label">SNR</span>' + snr + '</div>' +
-          '<div class="mc-rt-detail-relay"><span class="mc-rt-detail-label">activity</span>' + ratioHtml + '</div>' +
+          (data.refused ? '' : '<div class="mc-rt-detail-snr"><span class="mc-rt-detail-label">SNR</span>' + snr + '</div>' +
+          '<div class="mc-rt-detail-relay"><span class="mc-rt-detail-label">activity</span>' + ratioHtml + '</div>') +
           '<div class="mc-rt-detail-also">' + alsoIn + '</div>' +
         '</div>';
     });
@@ -1615,4 +1623,5 @@
   }
 
   window.MeshRouteView = { render: render };
+  window.MeshRouteView._test = { renderHopDetail: renderHopDetail };
 })();

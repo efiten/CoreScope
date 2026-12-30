@@ -38,7 +38,7 @@ function buildCtx(hash, initialStorage) {
       setItem: (k, v) => { storage[k] = String(v); },
       removeItem: (k) => { delete storage[k]; },
     },
-    fetch: async (url) => ({ json: async () => (url === '/api/config/regions' ? REGIONS : {}) }),
+    fetch: async (url) => ({ ok: true, json: async () => (url === '/api/config/regions' ? REGIONS : {}) }),
     URLSearchParams, console, setTimeout, clearTimeout,
   };
   ctx.window = ctx;

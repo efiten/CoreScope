@@ -275,19 +275,41 @@ test('handles a bare-array /api/nodes response shape', async () => {
 // its distinct error contract (throws on a non-OK page rather than returning a
 // silent partial). Keeping this test next to the helper's prevents the two
 // copies from drifting unnoticed.
-function loadAreaMapHelper(fetchImpl) {
+function areaMapFunction(name) {
   const html = fs.readFileSync('public/area-map.html', 'utf8');
-  const start = html.indexOf('async function fetchAllNodesPaged');
-  assert(start !== -1, 'fetchAllNodesPaged not found in area-map.html');
+  const start = html.search(new RegExp('(async )?function ' + name + '\\('));
+  assert(start !== -1, name + ' not found in area-map.html');
   let depth = 0, end = -1;
   for (let i = html.indexOf('{', start); i < html.length; i++) {
     if (html[i] === '{') depth++;
     else if (html[i] === '}' && --depth === 0) { end = i + 1; break; }
   }
-  const src = html.slice(start, end);
-  // Provide fetch + baseUrl as closure params (the function references both).
-  return new Function('fetch', 'baseUrl', src + '\nreturn fetchAllNodesPaged;')(fetchImpl, 'http://host');
+  return html.slice(start, end);
 }
+
+// Provide what the functions reference as closure params.
+function loadAreaMapHelper(fetchImpl, page) {
+  const p = Object.assign({ baseUrl: 'http://host', base: '', origin: 'http://page', apiFetch: () => { throw new Error('CSApi.fetch asked'); } }, page);
+  return new Function('fetch', 'baseUrl', 'window', 'location',
+    areaMapFunction('serverFetch') + areaMapFunction('fetchAllNodesPaged') + '\nreturn fetchAllNodesPaged;')(
+    fetchImpl, p.baseUrl, { CSApi: { base: p.base, fetch: p.apiFetch } }, { origin: p.origin });
+}
+
+test('area-map asks its own server through CSApi, which has the visitor pass, and another one directly', async () => {
+  const answer = async () => ({ ok: true, json: async () => ({ nodes: [], has_more: false }) });
+  for (const [page, viaApi] of [
+    [{ baseUrl: '' }, true],
+    [{ baseUrl: 'http://page' }, true],
+    [{ baseUrl: 'http://other' }, false],
+    [{ baseUrl: 'http://api', base: 'http://api' }, false], // static build
+    [{ baseUrl: 'http://page', base: 'http://api' }, false],
+  ]) {
+    const direct = [], api = [];
+    await loadAreaMapHelper((u) => { direct.push(u); return answer(); }, Object.assign({ apiFetch: (u) => { api.push(u); return answer(); } }, page))('');
+    const url = '/api/nodes?limit=500&offset=0';
+    assert.deepStrictEqual([direct, api], viaApi ? [[], [url]] : [[page.baseUrl + url], []], JSON.stringify(page));
+  }
+});
 
 test('area-map inline helper paginates past the cap and dedups', async () => {
   const m = makeNodesFetch(1200, 500, { dupAtBoundary: true });

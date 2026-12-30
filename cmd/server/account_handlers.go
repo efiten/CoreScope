@@ -64,6 +64,7 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request, u
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	a.access.dropAccount(u.ID)
 	if err := a.invalidateTokens("password change", u.ID, users.PurposeEmailChange, users.PurposeReset); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -191,6 +192,7 @@ func (s *Server) handleAccountSessionDelete(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	s.auth.access.dropAccount(u.ID)
 	if id == sess.ID {
 		s.auth.clearSessionCookie(w)
 	}
@@ -223,6 +225,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, u *
 	if a.obsIdx != nil {
 		a.obsIdx.removeUser(u.ID)
 	}
+	a.access.accountChanged(u.ID)
 	a.audit(idPtr(u.ID), "user.delete.self", idPtr(u.ID), nil)
 	a.clearSessionCookie(w)
 	writeJSON(w, okResponse{OK: true, Message: "Your account was deleted."})

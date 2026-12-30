@@ -142,6 +142,14 @@ function setStatus(msg, isErr) {
   el.className = isErr ? 'err' : '';
 }
 
+// serverFetch asks the server of the Server field. The page's own server goes
+// through CSApi, which has the visitor pass and renews it.
+function serverFetch(path) {
+  if (!window.CSApi.base && (!baseUrl || baseUrl === location.origin)) return window.CSApi.fetch(path);
+  // eslint-disable-next-line no-restricted-syntax -- baseUrl is whichever server the page's Server field names, not necessarily CSApi's.
+  return fetch(baseUrl + path);
+}
+
 // ---- load from server ----
 async function load() {
   baseUrl = (document.getElementById('base-url').value || window.CSApi.base).replace(/\/$/, '');
@@ -156,8 +164,7 @@ async function load() {
   document.getElementById('show-nodes').checked = false;
 
   try {
-    // eslint-disable-next-line no-restricted-syntax -- baseUrl is whichever server the page's Server field names, not necessarily CSApi's.
-    const areasResp = await fetch(`${baseUrl}/api/config/areas/polygons`);
+    const areasResp = await serverFetch('/api/config/areas/polygons');
     if (!areasResp.ok) throw new Error(`areas/polygons: ${areasResp.status}`);
 
     // A config comment ("_comment") comes back as an entry with nothing in it.
@@ -238,8 +245,7 @@ function escapeHtml(s) {
 async function fetchAllNodesPaged(extra) {
   const PAGE = 500, CAP = 10000, out = [];
   for (let off = 0; off < CAP; off += PAGE) {
-    // eslint-disable-next-line no-restricted-syntax -- baseUrl is whichever server the page's Server field names, not necessarily CSApi's.
-    const r = await fetch(`${baseUrl}/api/nodes?limit=${PAGE}&offset=${off}${extra}`);
+    const r = await serverFetch(`/api/nodes?limit=${PAGE}&offset=${off}${extra}`);
     if (!r.ok) throw new Error(`/api/nodes ${r.status} at offset ${off}`);
     const d = await r.json();
     const page = Array.isArray(d) ? d : (d.nodes || []);
@@ -265,7 +271,10 @@ async function loadAreaNodes(areaKey, color, group) {
         ${escapeHtml(n.public_key?.slice(0,16) || '')}…<br>GPS: ${n.lat.toFixed(5)}, ${n.lon.toFixed(5)}<br><em>${escapeHtml(areaKey)}</em></div>`);
       group.addLayer(m);
     });
-  } catch (e) { console.error('loadAreaNodes failed for', areaKey, e); }
+  } catch (e) {
+    console.error('loadAreaNodes failed for', areaKey, e);
+    setStatus('Error: ' + e.message, true);
+  }
 }
 
 function buildNodeLayer() {

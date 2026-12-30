@@ -712,6 +712,7 @@ var adminOnly = map[string]bool{
 	"/api/admin/notifications/push-relay": true,
 	"/api/admin/notifications/pushover":   true,
 	"/api/admin/repeater-claim-requests":  true,
+	"/api/admin/api-access":               true,
 }
 
 // Request points: near enough to the fixture nodes for the planner to accept
@@ -769,6 +770,7 @@ func leakRouteParams(f *lkFixture) map[string][]lkRequest {
 		"/api/config/areas":              get("/api/config/areas"),
 		"/api/config/areas/polygons":     get("/api/config/areas/polygons"),
 		"/api/healthz":                   get("/api/healthz"),
+		"/api/terms":                     get("/api/terms"),
 		// Only a signature over the challenge, and 404 while no enrollment runs.
 		"/api/push-relay/enrollment-proof": {{path: "/api/push-relay/enrollment-proof?challenge=" + strings.Repeat("A", 43), status: http.StatusNotFound, want: `"error"`}},
 		"/api/health":                      get("/api/health"),
@@ -915,6 +917,7 @@ func leakRouteParams(f *lkFixture) map[string][]lkRequest {
 		"/api/account/companions":        {{path: "/api/account/companions", auth: true, want: comp}},
 		"/api/account/export":            {{path: "/api/account/export", auth: true, want: comp}},
 		"/api/account/proposals":         user("/api/account/proposals"),
+		"/api/account/api-keys":          user("/api/account/api-keys"),
 		"/api/account/observer-login":    user("/api/account/observer-login"),
 		"/api/account/notifications":     {{path: "/api/account/notifications", auth: true, want: rep}},
 		"/api/account/repeaters":         {{path: "/api/account/repeaters", auth: true, want: rep}},

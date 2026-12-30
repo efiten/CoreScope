@@ -137,9 +137,7 @@ func (a *authService) allow(w http.ResponseWriter, r *http.Request, l *rateLimit
 	if ip, distinct := a.ipr.clientIP(r); distinct && ip != nil {
 		keys = append([]string{"ip:" + ip.String()}, extraKeys...)
 	} else {
-		a.warnIndistinct.Do(func() {
-			log.Printf("[users] rate limits by IP are off: requests arrive from a proxy and userManagement.trustedProxies is empty; per-address limits still apply, and the webhook limiter is off too")
-		})
+		a.warnNoClientIP()
 	}
 	for _, k := range keys {
 		if ok, wait := l.take(k); !ok {
@@ -150,12 +148,20 @@ func (a *authService) allow(w http.ResponseWriter, r *http.Request, l *rateLimit
 	return true
 }
 
+// warnNoClientIP logs once that limits by client IP do not work.
+func (a *authService) warnNoClientIP() {
+	a.warnIndistinct.Do(func() {
+		log.Printf("[users] rate limits by IP are off: requests arrive from a proxy and userManagement.trustedProxies is empty; per-address limits still apply, the webhook limiter is off too, and so are the visitor limits of apiAccess")
+	})
+}
+
+// setRetryAfter sets Retry-After in whole seconds, at least 1.
+func setRetryAfter(w http.ResponseWriter, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
+}
+
 // writeTooManyRequests answers 429 with a Retry-After of at least 1 s.
 func writeTooManyRequests(w http.ResponseWriter, wait time.Duration) {
-	secs := int(math.Ceil(wait.Seconds()))
-	if secs < 1 {
-		secs = 1
-	}
-	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	setRetryAfter(w, wait)
 	writeError(w, http.StatusTooManyRequests, "too many attempts, try again later")
 }

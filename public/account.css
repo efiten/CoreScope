@@ -39,7 +39,7 @@
 .account-owned { margin-left: 4px; font-size: var(--fs-xs, 11px); color: var(--link-color); text-decoration: none; }
 .account-form { display: flex; flex-direction: column; gap: 12px; }
 .account-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-sm); color: var(--text-muted); }
-.account-field input { padding: 8px 10px; min-height: 48px; border: 1px solid var(--border); border-radius: 6px;
+.account-field input, .account-field textarea { padding: 8px 10px; min-height: 48px; border: 1px solid var(--border); border-radius: 6px;
   background: var(--input-bg); color: var(--text); font: inherit; box-sizing: border-box; }
 /* The global .btn-primary is white on --accent (2.75:1), so account forms use
    their own buttons: --text-on-accent on --accent-strong, as .tab-btn.active does. */
@@ -64,6 +64,24 @@
 .account-sessions li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: var(--fs-sm); }
 .um-chip-device { margin-left: 4px; font-size: var(--fs-xs, 11px); color: var(--text-muted); }
 .account-sessions li.account-empty { color: var(--text-muted); }
+
+/* API access page (api-terms.js) and API keys tab (api-keys.js). */
+.api-terms-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.api-terms-box { max-height: 16em; overflow-y: auto; padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; font-size: var(--fs-sm); }
+.api-terms-page a, #apiKeysSection .account-hint a { color: var(--link-color); }
+.account-field textarea { resize: vertical; }
+.api-example { padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); overflow-x: auto; font-size: var(--fs-sm); }
+.api-key-list { list-style: none; padding: 0; margin: 0; }
+.api-key-list > li { padding: 12px 0; border-bottom: 1px solid var(--border); font-size: var(--fs-sm); }
+.api-key-list > li:last-child { border-bottom: 0; }
+.api-key-list .account-empty { color: var(--text-muted); }
+.api-key-list p { margin: 6px 0; }
+.api-key-list caption { text-align: left; color: var(--text-muted); }
+.api-key-head, .api-key-text { overflow-wrap: anywhere; }
+.api-key-text { white-space: pre-wrap; }
+.api-key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.api-key-new { margin: 8px 0; padding: 12px; border: 1px solid var(--status-green-text); border-radius: 6px; }
+.api-key-token { display: block; margin-bottom: 8px; overflow-wrap: anywhere; user-select: all; }
 
 .cs-auth-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2000; opacity: 0; pointer-events: none;
   background: var(--card-bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px 16px; transition: opacity .2s; }

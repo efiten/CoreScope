@@ -48,7 +48,12 @@
     if (_loaded) return _regions;
     var picksLoaded = fetchQuickPicks();
     try {
-      var data = await CSApi.fetch('/api/config/regions').then(function (r) { return r.json(); });
+      var data = await CSApi.fetch('/api/config/regions').then(function (r) {
+        // An error body is not a region list: the cleanup below would drop
+        // the saved selection.
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      });
       _regions = data || {};
       _loaded = true;
       // If stored selection has codes no longer valid, clean up

@@ -121,6 +121,13 @@ CORESCOPE_IMAGE=ghcr.io/kpa-clawbot/corescope:edge \
   reaches a published port 3000 through Docker's proxy (from the host itself or
   over IPv6, for example) arrives from there, so its own `X-Forwarded-For`
   would be believed.
+- With [API access](user-guide/api-access.md) on, the web container serves the pages, so the
+  server cannot give a visitor pass with them. A new visitor's first requests are refused and the
+  page then asks for a pass (`POST /api/visitor-pass`), which needs the right
+  `userManagement.publicBaseUrl` and is limited to 30 per hour per client address. In `observe`
+  such first requests show up under *Clients without access*. Over plain HTTP all requests of such a
+  visitor do: a browser says where a request comes from only over HTTPS or on `localhost`, and
+  without that the server does not recognise the page and gives no pass.
 
 ### Static host or CDN
 
@@ -130,6 +137,9 @@ cross-origin, so the server lists the UI's origin in `CORS_ALLOWED_ORIGINS`.
 It sends no cookies; logins and admin pages link to the classic UI on the
 server. Setup, previews, server settings and rollback:
 [deploy/static/README.md](../deploy/static/README.md).
+
+This build does not work with [API access](user-guide/api-access.md) in mode `enforce`: without
+cookies it has no visitor pass, so the server refuses its requests for data.
 
 `make web` leaves precompression off by default. For a host that serves
 precompressed assets, set `PRECOMPRESS=true` and install Node.js in the
@@ -864,6 +874,9 @@ anyone who can send requests from inside those ranges (for example CDN
 workers) can choose the hop CoreScope uses. Traefik appends to
 `X-Forwarded-For` by default for trusted entrypoints; check yours.
 
+The visitor limits of [API access](user-guide/api-access.md) use
+`userManagement.trustedProxies` instead, with the same rules.
+
 ### Option 2: Built-in Caddy (auto-TLS)
 
 The container includes Caddy for automatic Let's Encrypt certificates:
@@ -914,6 +927,9 @@ http://your-instance/api/docs
 ```bash
 curl http://your-instance/api/spec | jq .
 ```
+
+With [API access](user-guide/api-access.md) in mode `enforce` both stay open, but the data routes
+need a key: `curl -H "Authorization: Bearer csk_..." http://your-instance/api/nodes`.
 
 **For bot/integration developers:** The spec includes all request parameters, response schemas, and example values. Import it into Postman, Insomnia, or any OpenAPI-compatible tool.
 
@@ -1031,13 +1047,15 @@ the operator-side bypass rule.
 
 ### Docker health check
 
-The container includes a built-in health check that hits `/api/stats`:
+The image has no health check of its own. The compose files in this repository add one that reads
+`/api/healthz` every 30 seconds:
 
 ```bash
 docker inspect --format='{{.State.Health.Status}}' corescope
 ```
 
-Docker reports `healthy` or `unhealthy` automatically. The check runs every 30 seconds.
+Docker then reports `healthy` or `unhealthy`. A container started with a plain `docker run` has no
+health status, unless you give it a `--health-cmd`.
 
 ### Manual health check
 
@@ -1058,6 +1076,15 @@ Returns JSON with packet counts, node counts, and version info:
   "version": "v3.4.1"
 }
 ```
+
+With [API access](user-guide/api-access.md) in mode `enforce`, `/api/stats` answers 401 without a
+key. Use `/api/healthz`, which stays open, or send the operator key in `X-API-Key`.
+These scripts for operators read data routes without a key:
+
+- `./manage.sh status` leaves out the line with packets and nodes.
+- `scripts/check-cdn-bypass.sh` stops with `endpoint returned HTTP 401`.
+- `scripts/capture-fixture.sh` and `scripts/map-perf` do not work against such a server. Run them
+  against one with the mode off.
 
 ### Log monitoring
 

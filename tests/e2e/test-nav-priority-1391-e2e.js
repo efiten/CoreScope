@@ -203,7 +203,11 @@ async function main() {
           // nav link has to be registered, after index.html, bottom-nav.js
           // MORE_ROUTES and nav-drawer.js ROUTES.
           const ALL_NON_HIGH = ['#/channels', '#/tools', '#/observers', '#/analytics', '#/perf', '#/audio-lab', '#/scope-audit'];
-          const expectedMore = ALL_NON_HIGH.filter(h => h !== expectedActive).sort();
+          // With apiAccess on, roles.js adds the API link, and app.js then also
+          // fits the optional Coverage link.
+          const optional = await page.evaluate(() => (window.MC_USER_MGMT && window.MC_USER_MGMT.apiAccess
+            ? ['#/api-terms'].concat(window.MC_CLIENT_RX_COVERAGE ? '#/rx-coverage' : []) : []));
+          const expectedMore = ALL_NON_HIGH.concat(optional).filter(h => h !== expectedActive).sort();
           assert.deepStrictEqual(
             [...data.moreItems].sort(),
             expectedMore,

@@ -844,6 +844,15 @@ let wsLastMessageAt = 0;
 let wsWatchdogTimer = null;
 let wsReconnectTimer = null;
 
+// With apiAccess on, the server refuses a socket without a valid visitor
+// pass, and the browser does not say why a connect failed. So a failed
+// connect gets a new pass before the next one, at most once per
+// WS_PASS_RENEW_MS: the server may simply be down.
+const WS_PASS_RENEW_MS = 5 * 60 * 1000;
+const WS_BACKOFF_MAX_MS = 60000;
+let wsFailedConnects = 0; // in a row
+let wsPassRenewedAt = 0;
+
 // --- Brand-logo packet-driven pulse (#1173) ---
 // Replaces the legacy live-dot indicator. Class-toggle only (CSS animations); colors come from
 // --logo-accent / --logo-accent-hi tokens. Test seam at window.__corescopeLogo.
@@ -1016,17 +1025,46 @@ function checkWSLiveness() {
   connectWS();
 }
 
+function apiAccessOn() { return !!(window.MC_USER_MGMT && window.MC_USER_MGMT.apiAccess); }
+
+// With apiAccess on, a refused socket can stay refused for hours, so the wait
+// doubles per failed connect.
+function wsReconnectDelay() {
+  const base = window.WS_RECONNECT_MS || 3000;
+  if (!apiAccessOn() || wsFailedConnects < 2) return base;
+  return Math.max(base, Math.min(base * Math.pow(2, wsFailedConnects - 1), WS_BACKOFF_MAX_MS));
+}
+
 function connectWS() {
   clearTimeout(wsReconnectTimer);
   wsReconnectTimer = null;
+  if (CSApi.limitedUntil()) {
+    // A new connection would be refused. An open socket stays until then.
+    wsReconnectTimer = setTimeout(connectWS, window.WS_RECONNECT_MS || 3000);
+    return;
+  }
   dropWS();
+  if (wsFailedConnects && apiAccessOn() && !CSApi.passBlocked() &&
+      Date.now() - wsPassRenewedAt >= WS_PASS_RENEW_MS) {
+    wsPassRenewedAt = Date.now();
+    // Connects anyway when the renewal gets no answer.
+    wsReconnectTimer = setTimeout(connectWS, WS_STALE_MS);
+    CSApi.renewPass().then(() => { if (!ws) connectWS(); });
+    return;
+  }
   const sock = new WebSocket(CSApi.wsUrl('/ws'));
   ws = sock;
   // Measured from creation, so a handshake that never completes is caught too.
   wsLastMessageAt = Date.now();
   wsWatchdogTimer = setTimeout(checkWSLiveness, WS_STALE_MS);
-  sock.onopen = () => Logo.setConnected(true);
+  let opened = false;
+  sock.onopen = () => {
+    opened = true;
+    wsFailedConnects = 0;
+    Logo.setConnected(true);
+  };
   sock.onclose = () => {
+    if (!opened) wsFailedConnects++;
     clearTimeout(wsWatchdogTimer);
     wsWatchdogTimer = null;
     Logo.setConnected(false);
@@ -1034,7 +1072,7 @@ function connectWS() {
     // sibling `wsReconnectMs`. It used to apply only to the live map's own
     // socket; now that every view shares this one, the operator's setting
     // applies here or nowhere.
-    wsReconnectTimer = setTimeout(connectWS, window.WS_RECONNECT_MS || 3000);
+    wsReconnectTimer = setTimeout(connectWS, wsReconnectDelay());
   };
   sock.onerror = () => sock.close();
   sock.onmessage = (e) => {
@@ -1413,7 +1451,7 @@ function routeTitle(page, param) {
     channels: 'Channels', observers: 'Observers', analytics: 'Analytics',
     'scope-audit': 'Scope Audit', perf: 'Performance', 'audio-lab': 'Audio Lab',
     'tools-landing': 'Tools', traces: 'Packet Trace', 'path-inspector': 'Path Inspector', planner: 'Repeater Planner',
-    account: 'Account', admin: 'Admin', compare: 'Observer Comparison', 'rx-coverage': 'RX Coverage',
+    account: 'Account', admin: 'Admin', compare: 'Observer Comparison', 'rx-coverage': 'RX Coverage', 'api-terms': 'API access',
   };
   return Object.prototype.hasOwnProperty.call(names, page) ? names[page] : 'Not Found';
 }
@@ -1660,6 +1698,36 @@ window.addEventListener('theme-changed', () => {
 window.addEventListener('timestamp-mode-changed', () => {
   window.dispatchEvent(new CustomEvent('theme-refresh', { detail: { timestampsChanged: true } }));
 });
+
+function loadThemeConfig() {
+  CSApi.fetch('/api/config/theme', { cache: 'no-store' }).then(r => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(cfg => {
+    // Normalize timestamp defaults
+    cfg = cfg || {};
+    if (!cfg.timestamps) cfg.timestamps = {};
+    const tsCfg = cfg.timestamps;
+    if (tsCfg.defaultMode !== 'absolute' && tsCfg.defaultMode !== 'ago') tsCfg.defaultMode = 'ago';
+    if (tsCfg.timezone !== 'utc' && tsCfg.timezone !== 'local') tsCfg.timezone = 'local';
+    if (tsCfg.formatPreset !== 'iso' && tsCfg.formatPreset !== 'iso-seconds' && tsCfg.formatPreset !== 'locale') tsCfg.formatPreset = 'iso';
+    if (typeof tsCfg.customFormat !== 'string') tsCfg.customFormat = '';
+    tsCfg.allowCustomFormat = tsCfg.allowCustomFormat === true;
+
+    // Customizer v2: set server defaults and run full pipeline
+    // (reads localStorage overrides → merges → sets SITE_CONFIG → applies CSS → dispatches theme-changed)
+    if (window._customizerV2) {
+      window._customizerV2.init(cfg);
+    } else {
+      // Fallback if customize-v2.js didn't load
+      window.SITE_CONFIG = cfg;
+    }
+  }).catch(() => {
+    window.SITE_CONFIG = { timestamps: { defaultMode: 'ago', timezone: 'local', formatPreset: 'iso', customFormat: '', allowCustomFormat: false } };
+    if (window._customizerV2) window._customizerV2.init(window.SITE_CONFIG, true);
+  });
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   connectWS();
   setupWSResumeCheck();
@@ -1801,7 +1869,7 @@ window.addEventListener('DOMContentLoaded', () => {
     // at a time (right-to-left, lowest priority first) until it does.
     // Then mirror the hidden links into the "More ▾" menu so nothing
     // disappears from the user's reach.
-    const allLinks = Array.from(linksContainer.querySelectorAll('.nav-link'));
+    let allLinks = Array.from(linksContainer.querySelectorAll('.nav-link'));
     // overflowQueue (#1105 MINOR 6): the order links are removed from the
     // inline strip when space runs out. Built right-to-left from
     // non-priority links (lowest priority dropped first) and then high-
@@ -1860,6 +1928,10 @@ window.addEventListener('DOMContentLoaded', () => {
     }
 
     function applyNavPriority() {
+      // roles.js adds the API link after this code ran.
+      if (linksContainer.querySelector('[data-route="api-terms"]')) {
+        allLinks = Array.from(linksContainer.querySelectorAll('.nav-link'));
+      }
       navTop.classList.remove('nav-hide-stats', 'nav-compact');
       // Skip on mobile (<768px) — hamburger CSS owns that layout.
       if (window.innerWidth < 768) {
@@ -2137,10 +2209,15 @@ window.addEventListener('DOMContentLoaded', () => {
     if (!q) { searchResults.innerHTML = ''; return; }
     searchTimeout = setTimeout(async () => {
       try {
+        let failed = false;
+        const load = (path) => CSApi.fetch(path).then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        }).catch(() => { failed = true; return []; });
         const [packets, nodes, channels, reported] = await Promise.all([
-          CSApi.fetch('/api/packets?limit=5&hash=' + encodeURIComponent(q)).then(r => r.json()).catch(() => ({ packets: [] })),
-          CSApi.fetch('/api/nodes?search=' + encodeURIComponent(q)).then(r => r.json()).catch(() => []),
-          CSApi.fetch('/api/channels').then(r => r.json()).catch(() => []),
+          load('/api/packets?limit=5&hash=' + encodeURIComponent(q)),
+          load('/api/nodes?search=' + encodeURIComponent(q)),
+          load('/api/channels'),
           // Repeaters known only from their reported name are not in /api/nodes.
           window.ReportedNodes ? window.ReportedNodes.load() : Promise.resolve({ nodes: [] })
         ]);
@@ -2167,7 +2244,7 @@ window.addEventListener('DOMContentLoaded', () => {
               <span class="search-result-type">Channel</span>${escapeHtml(c.name)}</div>`;
           }
         }
-        if (!html) html = '<div class="search-no-results">No results found</div>';
+        if (!html) html = '<div class="search-no-results">' + (failed ? 'Search error' : 'No results found') + '</div>';
         searchResults.innerHTML = html;
       } catch { searchResults.innerHTML = '<div class="search-no-results">Search error</div>'; }
     }, 300);
@@ -2235,29 +2312,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // --- Theme Customization ---
   // Fetch theme config and apply via customizer v2 pipeline
-  CSApi.fetch('/api/config/theme', { cache: 'no-store' }).then(r => r.json()).then(cfg => {
-    // Normalize timestamp defaults
-    cfg = cfg || {};
-    if (!cfg.timestamps) cfg.timestamps = {};
-    const tsCfg = cfg.timestamps;
-    if (tsCfg.defaultMode !== 'absolute' && tsCfg.defaultMode !== 'ago') tsCfg.defaultMode = 'ago';
-    if (tsCfg.timezone !== 'utc' && tsCfg.timezone !== 'local') tsCfg.timezone = 'local';
-    if (tsCfg.formatPreset !== 'iso' && tsCfg.formatPreset !== 'iso-seconds' && tsCfg.formatPreset !== 'locale') tsCfg.formatPreset = 'iso';
-    if (typeof tsCfg.customFormat !== 'string') tsCfg.customFormat = '';
-    tsCfg.allowCustomFormat = tsCfg.allowCustomFormat === true;
-
-    // Customizer v2: set server defaults and run full pipeline
-    // (reads localStorage overrides → merges → sets SITE_CONFIG → applies CSS → dispatches theme-changed)
-    if (window._customizerV2) {
-      window._customizerV2.init(cfg);
-    } else {
-      // Fallback if customize-v2.js didn't load
-      window.SITE_CONFIG = cfg;
-    }
-  }).catch(() => {
-    window.SITE_CONFIG = { timestamps: { defaultMode: 'ago', timezone: 'local', formatPreset: 'iso', customFormat: '', allowCustomFormat: false } };
-    if (window._customizerV2) window._customizerV2.init(window.SITE_CONFIG);
-  });
+  loadThemeConfig();
 
   // Navigate immediately — don't gate data-fetching pages on cosmetic theme fetch
   if (!location.hash || location.hash === '#/') location.hash = '#/home';

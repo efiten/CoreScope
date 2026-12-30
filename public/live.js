@@ -112,6 +112,43 @@
   }
   function setObserverIataMap(m) { observerIataMap = m || {}; }
 
+  let rosterRefusedAt = null; // ms, while the last load of the roster was refused
+
+  // Fetch observer roster to build observer_id → IATA map.
+  // /api/observers returns `{observers:[...], server_time:"..."}`
+  // (cmd/server/types.go ObserverListResponse) — NOT a top-level array.
+  // Bug #1136: previously parsed as array → map empty → region filter
+  // dropped every packet.
+  function loadObserverRoster() {
+    return CSApi.fetch('/api/observers').then(function(r) {
+      if (r.status === 401 || r.status === 429) throw Object.assign(new Error('refused'), { refused: true });
+      if (!r.ok) throw new Error('observers: HTTP ' + r.status);
+      return r.json();
+    }).then(function(data) {
+      rosterRefusedAt = null;
+      setObserverIataMap(buildObserverIataMap(data));
+    }).catch(function(e) {
+      // Any other failure changes nothing: after a refusal the roster is asked again,
+      // without one an active filter on an empty map hides all.
+      if (e && (e.refused || e.code === 'daily_limit')) rosterRefusedAt = Date.now();
+    });
+  }
+
+  // regionHides reports whether the region filter drops this packet group.
+  // While the roster is refused the region of an observer is not known, so
+  // nothing is dropped, and the roster is asked again at most once a minute.
+  function regionHides(packets, selected) {
+    if (!selected || !selected.length) return false;
+    if (rosterRefusedAt !== null) {
+      if (Date.now() - rosterRefusedAt >= 60000) {
+        rosterRefusedAt = Date.now();
+        loadObserverRoster();
+      }
+      return false;
+    }
+    return !packetMatchesRegion(packets, observerIataMap, selected);
+  }
+
   // #1189 R2 mesh-operator fix: live feed must show the observer's IATA pill
   // alongside the existing observation-count badge so operators on /live can tell SAME-
   // region from CROSS-region reception at a glance (same affordance as the
@@ -1446,11 +1483,14 @@
     // Fetch configurable map defaults (#115)
     let mapCenter = [37.45, -122.0];
     let mapZoom = 9;
+    let fallbackView = false; // a refusal hid the server's default: do not save this view
     try {
-      const mapCfg = await (await CSApi.fetch('/api/config/map')).json();
+      const mapRes = await CSApi.fetch('/api/config/map');
+      if (mapRes.status === 401 || mapRes.status === 429) fallbackView = true;
+      const mapCfg = await mapRes.json();
       if (Array.isArray(mapCfg.center) && mapCfg.center.length === 2) mapCenter = mapCfg.center;
       if (typeof mapCfg.zoom === 'number') mapZoom = mapCfg.zoom;
-    } catch { }
+    } catch (e) { if (e && e.code === 'daily_limit') fallbackView = true; }
     if (gen !== pageGen) return;
 
     // #1709: URL hash lat/lon/zoom is the highest-precedence viewport source.
@@ -1722,14 +1762,7 @@
     (function initLiveRegionFilter() {
       var rfEl = document.getElementById('liveRegionFilter');
       if (!rfEl || !window.RegionFilter) return;
-      // Fetch observer roster to build observer_id → IATA map.
-      // /api/observers returns `{observers:[...], server_time:"..."}`
-      // (cmd/server/types.go ObserverListResponse) — NOT a top-level array.
-      // Bug #1136: previously parsed as array → map empty → region filter
-      // dropped every packet.
-      CSApi.fetch('/api/observers').then(function(r) { return r.json(); }).then(function(data) {
-        setObserverIataMap(buildObserverIataMap(data));
-      }).catch(function() { /* leave map empty; filter will hide all when active */ });
+      loadObserverRoster();
       RegionFilter.init(rfEl, { dropdown: true });
       regionFilterChangeHandler = RegionFilter.onChange(function() {
         // #1108 — when the region selection changes, reload visible map
@@ -2330,15 +2363,16 @@
       ? parseViewportHash(location.hash) : null;
     if (urlVp) {
       map.setView([urlVp.lat, urlVp.lon], urlVp.zoom);
+      fallbackView = false;
     } else {
       const savedView = localStorage.getItem('live-map-view');
       if (savedView) {
-        try { const v = JSON.parse(savedView); map.setView([v.lat, v.lng], v.zoom); } catch {}
+        try { const v = JSON.parse(savedView); map.setView([v.lat, v.lng], v.zoom); fallbackView = false; } catch {}
       }
     }
     map.on('moveend', () => {
       const c = map.getCenter();
-      localStorage.setItem('live-map-view', JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom() }));
+      if (!fallbackView) localStorage.setItem('live-map-view', JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom() }));
     });
 
     // === VCR event listeners ===
@@ -3251,6 +3285,8 @@
   window._liveGetNodeFilterKeys = function() { return nodeFilterKeys; };
   window._livePacketMatchesRegion = packetMatchesRegion;
   window._liveSetObserverIataMap = setObserverIataMap;
+  window._liveLoadObserverRoster = loadObserverRoster;
+  window._liveRegionHides = regionHides;
   window._liveBuildObserverIataMap = buildObserverIataMap;
   window._liveGetObserverIataMap = function() { return observerIataMap; };
   window._liveSetNodeFilter = setNodeFilter;
@@ -3425,8 +3461,7 @@
 
     // --- Region filter (#1045): drop packet if no observation matches selected IATA ---
     if (window.RegionFilter && typeof RegionFilter.getSelected === 'function') {
-      var _regionSel = RegionFilter.getSelected();
-      if (_regionSel && _regionSel.length && !packetMatchesRegion(packets, observerIataMap, _regionSel)) return;
+      if (regionHides(packets, RegionFilter.getSelected())) return;
     }
 
     // --- Ensure ADVERT nodes appear on map ---

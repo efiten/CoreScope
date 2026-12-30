@@ -405,6 +405,12 @@ async function main() {
     assert(/need 2 points/.test(I2.jobErrorText(e)), 'jobErrorText shows a 400 message');
     assert(/Try again in 30 s/.test(I2.jobErrorText({ status: 429, retryAfter: 30 })), 'jobErrorText: 429 says when to retry');
     assert(/connection/.test(I2.jobErrorText({ status: 0 })), 'jobErrorText: network failure');
+    const limited = Object.assign(new Error('daily limit reached'), { code: 'daily_limit' });
+    const { MP: PL } = load({ fetch: () => Promise.reject(limited) });
+    let l = null;
+    await PL.fetchJob('/x').catch(x => { l = x; });
+    assert(l === limited, 'fetchJob passes the daily limit on');
+    assert(/daily limit/i.test(I2.jobErrorText(l)) && !I2.isRetryable(l), 'the daily limit is named, without a retry');
     assert(/more terrain tiles/.test(I2.jobErrorText({ status: 400, message: 'too_many_tiles' })), 'jobErrorText: too_many_tiles has its own message');
   }
   {

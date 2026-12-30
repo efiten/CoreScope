@@ -134,4 +134,7 @@ func TestCleanLabel(t *testing.T) {
 	if utf8.RuneCountInString(long) != 64 {
 		t.Fatalf("CleanLabel cap = %d runes", utf8.RuneCountInString(long))
 	}
+	if got := CleanText(" ab\x00cde", 3); got != "abc" {
+		t.Fatalf("CleanText = %q", got)
+	}
 }

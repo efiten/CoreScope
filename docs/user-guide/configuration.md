@@ -247,6 +247,10 @@ See [Geographic Filtering](geofilter.md) for the full guide.
 
 Opt-in: serve approximate node positions instead of exact ones (`locationPrivacy` block, secret via `CORESCOPE_LOCATION_SECRET`). See [Location Privacy](../location-privacy.md).
 
+## API access
+
+Opt-in: tools and other sites need an API key, and visitors get a daily limit (`apiAccess` block, needs `userManagement`). Off by default. See [API access](api-access.md).
+
 ## Areas
 
 ```json

@@ -128,6 +128,8 @@ const corsExposedHeaders = "Retry-After, X-CoreScope-Load-Status"
 // header, for every listed origin: each deployment under a wildcard entry included,
 // so with "*" in corsAllowedOrigins any origin may send token-bearing writes
 // to them. No cookies go with those requests, so a write needs the token.
+// With apiAccess on, the repeater catalog also allows the Authorization header,
+// for reads only (catalogTakesToken).
 // Credentialed CORS is intentionally NOT enabled.
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +189,11 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		} else {
 			// Embed contract — see comment above.
 			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
+			headers := "Content-Type, X-API-Key"
+			if s.auth != nil && s.auth.catalogTakesToken(r.URL.Path) {
+				headers = "Authorization, " + headers
+			}
+			w.Header().Set("Access-Control-Allow-Headers", headers)
 		}
 
 		// Handle preflight

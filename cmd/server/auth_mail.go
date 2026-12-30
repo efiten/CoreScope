@@ -23,10 +23,18 @@ type mailLine struct{ text, url string }
 // HTML.
 type mailBlock struct{ title, note, body string }
 
+// mailQuote is text a user wrote. Every line of it is marked with "> ", so
+// it cannot pass for text of the mail itself.
+type mailQuote struct {
+	title string
+	lines []string
+}
+
 type mailContent struct {
 	subject     string
 	greeting    string
 	paragraphs  []string
+	quote       mailQuote   // after the paragraphs, left out without lines
 	pre         []mailBlock // after the paragraphs
 	lines       []mailLine  // after the paragraphs
 	actionLabel string
@@ -61,6 +69,17 @@ func (a *authService) render(to, toName, tag string, c mailContent) mailer.Messa
 	for _, p := range c.paragraphs {
 		text.WriteString(p + "\n\n")
 		h.WriteString("<p>" + html.EscapeString(p) + "</p>")
+	}
+	if len(c.quote.lines) > 0 {
+		text.WriteString(c.quote.title + ":\n")
+		h.WriteString("<p>" + html.EscapeString(c.quote.title) + `:</p><blockquote style="border-left:3px solid #ccc;margin-left:0;padding-left:12px">`)
+		for _, l := range c.quote.lines {
+			l = "> " + mailSafeText(l)
+			text.WriteString(l + "\n")
+			h.WriteString(html.EscapeString(l) + "<br>")
+		}
+		text.WriteString("\n")
+		h.WriteString("</blockquote>")
 	}
 	for _, b := range c.pre {
 		text.WriteString("=== " + b.title + " ===\n" + b.note + "\n\n" + b.body + "\n\n")

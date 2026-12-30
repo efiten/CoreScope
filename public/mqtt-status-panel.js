@@ -231,7 +231,10 @@
       if (stopped) return;
       Promise.resolve()
         .then(function () { return fetchImpl('/api/mqtt/status'); })
-        .then(function (r) { return r && r.json ? r.json() : r; })
+        .then(function (r) {
+          if (r && r.ok === false) throw new Error('HTTP ' + r.status);
+          return r && r.json ? r.json() : r;
+        })
         .then(function (payload) {
           if (stopped) return;
           renderPanel(container, payload, Date.now());

@@ -65,12 +65,13 @@ func repeaterRoute(path string) string {
 // caller's canEdit and claimedByMe), and so does the list of the caller's
 // own claims (My repeaters), which an app cannot build from the public
 // catalog: claimers there are display names, and a claimed repeater may
-// have left the node list.
+// have left the node list. The catalog takes them for apiAccess, which
+// refuses anonymous readers.
 func bearerScopesFor(method, path string) []string {
 	switch {
 	case path == "/api/auth/me", path == "/api/auth/logout":
 		return deviceScopes
-	case path == "/api/account/repeaters":
+	case path == "/api/account/repeaters", path == repeaterCatalogPath:
 		if method == http.MethodGet || method == http.MethodHead {
 			return []string{deviceScopeRepeaterClaim, deviceScopeRepeaterEdit}
 		}
@@ -104,10 +105,19 @@ func bearerScopesFor(method, path string) []string {
 // It is judged on the path alone, since a preflight names the method only in
 // a header: the repeater routes count whatever the method, and every other
 // route by the scopes a GET needs. That covers the My repeaters list, which
-// takes a token for GET and HEAD only.
+// takes a token for GET and HEAD only. Not the catalog: see catalogTakesToken.
 func bearerCORSPath(path string) bool {
 	return path == "/api/auth/device-token" || repeaterRoute(path) != "" ||
-		len(bearerScopesFor(http.MethodGet, path)) > 0
+		path != repeaterCatalogPath && len(bearerScopesFor(http.MethodGet, path)) > 0
+}
+
+const repeaterCatalogPath = "/api/repeaters/info"
+
+// catalogTakesToken reports whether path is the repeater catalog and it needs
+// credentials: only with apiAccess on. Without it the catalog is public and
+// its CORS answer is that of any other read.
+func (a *authService) catalogTakesToken(path string) bool {
+	return a.access != nil && path == repeaterCatalogPath
 }
 
 // hasAnyScope reports whether sess holds at least one of scopes.
@@ -128,6 +138,11 @@ func bearerToken(r *http.Request) (string, bool) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		return "", false
 	}
+	return bearerValue(r)
+}
+
+// bearerValue returns the token of an "Authorization: Bearer" header.
+func bearerValue(r *http.Request) (string, bool) {
 	const prefix = "Bearer "
 	h := r.Header.Get("Authorization")
 	if len(h) < len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
@@ -187,26 +202,43 @@ func (a *authService) clearSessionCookie(w http.ResponseWriter) {
 // A session last seen more than a day ago is extended (sliding expiry)
 // and its cookie re-issued.
 func (a *authService) currentUser(w http.ResponseWriter, r *http.Request) (*users.User, *users.Session) {
+	u, sess, err := a.cookieUser(w, r)
+	if err != nil {
+		return nil, nil
+	}
+	return u, sess
+}
+
+// cookieUser is currentUser with the reason: users.ErrNotFound when there is
+// no valid session of an active user, any other error when users.db failed.
+func (a *authService) cookieUser(w http.ResponseWriter, r *http.Request) (*users.User, *users.Session, error) {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || c.Value == "" {
-		return nil, nil
+		return nil, nil, users.ErrNotFound
 	}
 	sess, err := a.st.LookupSession(c.Value)
+	if err != nil {
+		return nil, nil, err
+	}
 	// A device token is a bearer credential only: sent as the cookie it
 	// must not pass as a browser session.
-	if err != nil || sess.Kind != users.SessionKindWeb {
-		return nil, nil
+	if sess.Kind != users.SessionKindWeb {
+		return nil, nil, users.ErrNotFound
 	}
 	u, err := a.st.GetByID(sess.UserID)
-	if err != nil || u.Status != users.StatusActive {
-		return nil, nil
+	if err != nil {
+		return nil, nil, err
+	}
+	if u.Status != users.StatusActive {
+		return nil, nil, users.ErrNotFound
 	}
 	if time.Since(sess.LastSeenAt) > 24*time.Hour {
 		if err := a.st.ExtendSession(sess.ID, a.set.sessionTTL); err == nil {
-			a.setSessionCookie(w, c.Value, time.Now().Add(a.set.sessionTTL))
+			sess.ExpiresAt = time.Now().Add(a.set.sessionTTL)
+			a.setSessionCookie(w, c.Value, sess.ExpiresAt)
 		}
 	}
-	return u, sess
+	return u, sess, nil
 }
 
 // originOK requires the request's Origin (or, if absent, Referer) to be the

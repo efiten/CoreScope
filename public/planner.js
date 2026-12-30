@@ -468,6 +468,7 @@
         }).catch(function (e) {
           if (settled) return;
           if (isAbort(e) || (signal && signal.aborted)) { onAbort(); return; }
+          if (e && e.code === 'daily_limit') { done(reject, e); return; }
           fail(0, 'Network error', null);
         });
       }
@@ -480,6 +481,7 @@
   }
 
   function jobErrorText(err) {
+    if (err && err.code === 'daily_limit') return 'The daily limit is reached.';
     var s = err ? Number(err.status) : 0;
     var wait = err && err.retryAfter > 0 ? ' Try again in ' + err.retryAfter + ' s.' : ' Try again in a moment.';
     if (s === 400 && err.message === 'too_many_tiles') return 'These points span more terrain tiles than the server allows. Use points closer together.';
@@ -493,6 +495,7 @@
   }
 
   function isRetryable(err) {
+    if (err && err.code === 'daily_limit') return false;
     var s = err ? Number(err.status) : 0;
     return s === 0 || s === 429 || s >= 500;
   }
@@ -2528,6 +2531,7 @@
       normCfg: normCfg,
       parseRetryAfter: parseRetryAfter,
       jobErrorText: jobErrorText,
+      isRetryable: isRetryable,
       pointRowHtml: pointRowHtml,
       legRowHtml: legRowHtml,
       endRowHtml: endRowHtml,
