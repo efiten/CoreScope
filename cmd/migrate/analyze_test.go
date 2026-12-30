@@ -85,6 +85,11 @@ func TestCopyToPostgresAnalyzes(t *testing.T) {
 	if err := pg.QueryRow(`SELECT COUNT(*) FROM pg_stats WHERE schemaname = current_schema() AND tablename = 'nodes'`).Scan(&stats); err != nil || stats == 0 {
 		t.Errorf("pg_stats has %d rows for nodes (%v), want column statistics", stats, err)
 	}
+	var tuned int
+	if err := pg.QueryRow(`SELECT COUNT(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace
+		AND relname IN ('observations', 'transmissions') AND 'autovacuum_vacuum_scale_factor=0.02' = ANY(reloptions)`).Scan(&tuned); err != nil || tuned != 2 {
+		t.Errorf("%d of the 2 packet tables have the autovacuum thresholds (%v)", tuned, err)
+	}
 }
 
 func TestCopyUsersAnalyzes(t *testing.T) {

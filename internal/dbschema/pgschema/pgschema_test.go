@@ -675,6 +675,48 @@ func TestUpgradeFromVersion7WithHandMadeIndex(t *testing.T) {
 	}
 }
 
+// Version 14 reaches a new schema and an upgraded one, and the upgrade does
+// not wait for a transaction that has read and written both tables.
+func TestVersion14SetsAutovacuumThresholds(t *testing.T) {
+	db := dbxtest.OpenPostgres(t)
+	ctx := context.Background()
+	migs, err := loadMigrations(migrationFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(ctx, db, nil, migs[:13]); err != nil {
+		t.Fatalf("apply 1-13: %v", err)
+	}
+	busy, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Rollback() //nolint:errcheck // ends the transaction
+	for _, stmt := range []string{
+		`INSERT INTO transmissions (id, raw_hex, hash, first_seen) VALUES (1, 'aa', 'h', '2026-01-01T00:00:00Z')`,
+		`INSERT INTO observations (transmission_id, timestamp) VALUES (1, 1)`,
+		`SELECT COUNT(*) FROM observations JOIN transmissions ON transmissions.id = transmission_id`,
+	} {
+		if _, err := busy.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := Apply(upCtx, db, nil); err != nil {
+		t.Fatalf("the upgrade with an open transaction: %v", err)
+	}
+	for _, table := range []string{"observations", "transmissions"} {
+		var opts string
+		if err := db.QueryRow(`SELECT COALESCE(array_to_string(reloptions, ' '), '') FROM pg_class WHERE oid = CAST(? AS regclass)`, table).Scan(&opts); err != nil {
+			t.Fatal(err)
+		}
+		if want := "autovacuum_vacuum_scale_factor=0.02 autovacuum_vacuum_insert_scale_factor=0.02 autovacuum_analyze_scale_factor=0.02"; opts != want {
+			t.Errorf("%s: %q, want %q", table, opts, want)
+		}
+	}
+}
+
 // TestUpgradeFromVersion8WithAReader: a query that holds observations and then
 // asks for transmissions, the join order the server's queries use, must not
 // end in a deadlock with the migrations that drop the old indexes. An index an

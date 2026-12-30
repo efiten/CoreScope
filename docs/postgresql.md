@@ -1033,6 +1033,12 @@ An already running older server keeps answering. Migrations are forward-only: an
 refuses a database a newer one has migrated, so take a [backup](#backups-and-restore) first if
 you may need to go back.
 
+**Schema version 14** sets three autovacuum thresholds on `observations` and `transmissions` to 2%
+of the rows, so that the daily retention is vacuumed and analyzed in the same day or two at any
+size. It replaces values you set by hand on those tables for
+`autovacuum_vacuum_scale_factor`, `autovacuum_vacuum_insert_scale_factor` and
+`autovacuum_analyze_scale_factor`; set them again after the upgrade. Reads and writes go on.
+
 **Schema versions 9 to 13** build four indexes for the channel and node pages and drop seven they
 replace. A drop waits for every running read of its table, and later reads of that table queue
 behind it: do not upgrade while a `pg_dump` runs.
